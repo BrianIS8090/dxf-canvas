@@ -132,6 +132,7 @@ mod tests {
           "Справка · F1",
           "Тёмная тема",
           "Выбор",
+          "Совместить",
           "Линейный",
           "Диаметр",
           "Радиус",
@@ -171,6 +172,7 @@ mod tests {
     let context = egui::Context::default();
     configure_fonts_and_style(&context);
     for (label, tool) in [
+      ("Совместить", Tool::Align),
       ("Линейный", Tool::Linear),
       ("Диаметр", Tool::Diameter),
       ("Радиус", Tool::Radius),
@@ -441,6 +443,9 @@ pub(super) struct WorkspaceUi {
   inspector_visible: bool,
   focus_bounds: Option<Bounds>,
   pub(super) theme_dirty: bool,
+  pub(super) show_source_geometry: bool,
+  pub(super) show_curve_seams: bool,
+  pub(super) origin: super::origin::OriginCheck,
 }
 
 impl Default for WorkspaceUi {
@@ -453,6 +458,9 @@ impl Default for WorkspaceUi {
       inspector_visible: true,
       focus_bounds: None,
       theme_dirty: false,
+      show_source_geometry: false,
+      show_curve_seams: false,
+      origin: Default::default(),
     }
   }
 }
@@ -622,6 +630,12 @@ impl DxfCanvasApp {
               "V · Перемещать и масштабировать файлы",
             ),
             (
+              Tool::Align,
+              Icon::Focus,
+              "Совместить",
+              "M · Выберите точку на перемещаемом чертеже и точку на другом. Нужны два файла.",
+            ),
+            (
               Tool::Linear,
               Icon::Linear,
               "Линейный",
@@ -657,7 +671,11 @@ impl DxfCanvasApp {
               icon,
               label,
               wide,
-              loaded || tool == Tool::Select,
+              if tool == Tool::Align {
+                self.items.len() >= 2
+              } else {
+                loaded || tool == Tool::Select
+              },
               self.measurements.tool == tool,
             )
             .on_hover_text(format!(
@@ -678,10 +696,14 @@ impl DxfCanvasApp {
             self.measurements.can_undo(),
             false,
           )
-          .on_hover_text("Ctrl+Z · Отменить текущий или последний размер")
+          .on_hover_text(if self.measurements.tool == Tool::Align {
+            "Ctrl+Z · Отменить выбор точки или последнее совмещение"
+          } else {
+            "Ctrl+Z · Отменить текущий или последний размер"
+          })
           .clicked()
           {
-            self.measurements.undo();
+            self.undo_active_tool();
           }
           ui.menu_button(
             (
@@ -921,6 +943,26 @@ impl DxfCanvasApp {
                     self.workspace.tab = InspectorTab::Layers;
                   }
                 });
+                if ui
+                  .add(
+                    egui::Button::new("Точки и дуги").selected(self.workspace.show_source_geometry),
+                  )
+                  .clicked()
+                {
+                  self.workspace.show_source_geometry = !self.workspace.show_source_geometry;
+                }
+                if self.workspace.show_source_geometry {
+                  let palette = Palette::get(ui.ctx());
+                  ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(palette.accent, "● Точки");
+                    ui.colored_label(palette.success, "+ Центры");
+                    ui.colored_label(
+                      palette.drawing_color(Color32::from_rgb(146, 57, 175)),
+                      "⌒ Дуги",
+                    );
+                    ui.colored_label(palette.warning, "□ Управляющие");
+                  });
+                }
                 ui.separator();
                 ui.label(RichText::new("Масштаб на холсте").small().strong());
                 ui.horizontal(|ui| {
@@ -980,6 +1022,9 @@ impl DxfCanvasApp {
         }
       });
     if changed {
+      if self.measurements.tool == Tool::Align {
+        self.measurements.set_tool(Tool::Align);
+      }
       self.recalculate_world_bounds();
     }
     if let Some(index) = focus {
@@ -1038,6 +1083,7 @@ impl DxfCanvasApp {
     );
     ui.add_space(8.0);
     if crate::cad_render::layers_ui(ui, &mut self.items[index], &mut self.layer_filter) {
+      self.workspace.origin.invalidate();
       self.diagnostics.clear_selection();
       if self.diagnostics.enabled {
         self.diagnostics.reports.clear();
@@ -1050,6 +1096,45 @@ impl DxfCanvasApp {
   }
 
   fn check_panel(&mut self, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical()
+      .id_salt("check_panel")
+      .show(ui, |ui| {
+        let changed = ui
+          .checkbox(
+            &mut self.workspace.origin.enabled,
+            "Положение относительно (0, 0)",
+          )
+          .changed();
+        ui.checkbox(
+          &mut self.workspace.show_curve_seams,
+          "Начало и конец замкнутых кривых",
+        );
+        if changed {
+          self.workspace.origin.invalidate();
+        }
+        if (self.workspace.origin.enabled || self.workspace.show_curve_seams)
+          && let Some(index) = self.selected_file_picker(ui)
+        {
+          if self.workspace.origin.enabled
+            && let Some(bounds) =
+              self
+                .workspace
+                .origin
+                .panel(ui, index, &self.items[index], changed)
+          {
+            self.workspace.focus_bounds = Some(bounds);
+            self.diagnostics.clear_selection();
+            self.interaction = None;
+          }
+          if self.workspace.show_curve_seams {
+            self.seam_panel(ui, index);
+          }
+        }
+        self.geometry_check_panel(ui);
+      });
+  }
+
+  fn geometry_check_panel(&mut self, ui: &mut egui::Ui) {
     if !self.diagnostics.enabled {
       ui.add_space(12.0);
       ui.heading("Проверка геометрии");
@@ -1066,28 +1151,77 @@ impl DxfCanvasApp {
       );
       return;
     }
-    egui::ScrollArea::vertical()
-      .id_salt("check_panel")
-      .show(ui, |ui| {
-        show_legend(ui, &mut self.diagnostics);
-        for (index, item) in self.items.iter().enumerate() {
-          ui.label(RichText::new(&item.name).strong());
-          if let Some(report) = self.diagnostics.reports.get(index) {
-            let selected = self
-              .diagnostics
-              .selected
-              .filter(|s| s.item == index)
-              .map(|s| s.finding);
-            if let Some(finding) =
-              show_file_report(ui, report, index, selected, self.diagnostics.filter)
-            {
-              self.selected_item = Some(index);
-              self.diagnostics.select(index, finding);
-            }
-          }
-          ui.separator();
+    show_legend(ui, &mut self.diagnostics);
+    for (index, item) in self.items.iter().enumerate() {
+      ui.label(RichText::new(&item.name).strong());
+      if let Some(report) = self.diagnostics.reports.get(index) {
+        let selected = self
+          .diagnostics
+          .selected
+          .filter(|s| s.item == index)
+          .map(|s| s.finding);
+        if let Some(finding) =
+          show_file_report(ui, report, index, selected, self.diagnostics.filter)
+        {
+          self.selected_item = Some(index);
+          self.diagnostics.select(index, finding);
         }
-      });
+      }
+      ui.separator();
+    }
+  }
+
+  fn seam_panel(&mut self, ui: &mut egui::Ui, index: usize) {
+    let item = &self.items[index];
+    let seams: Vec<_> = super::geometry_ui::seams(item).collect();
+    if seams.is_empty() {
+      ui.label("На видимых слоях нет замкнутых кривых с заданным началом.");
+    } else {
+      ui.label(RichText::new("Н — начало · К — конец · Н/К — общая точка").small());
+      let mut focus = None;
+      egui::CollapsingHeader::new(format!("Стыки кривых ({})", seams.len()))
+        .id_salt(("curve_seams", index))
+        .default_open(true)
+        .show(ui, |ui| {
+          let row_height =
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+          egui::ScrollArea::vertical()
+            .id_salt(("curve_seam_rows", index))
+            .max_height(150.0)
+            .show_rows(ui, row_height, seams.len(), |ui, rows| {
+              for i in rows {
+                let (primitive, [start, end]) = seams[i];
+                let source = &item.appearance.source_curves[&primitive];
+                let label = if source.handle == 0 {
+                  format!("{} · {}", source.kind, i + 1)
+                } else {
+                  format!("{} · #{:X}", source.kind, source.handle)
+                };
+                if ui
+                  .button(label)
+                  .on_hover_text(format!(
+                    "Начало X {:.3}, Y {:.3}\nКонец X {:.3}, Y {:.3}",
+                    start.x, start.y, end.x, end.y
+                  ))
+                  .clicked()
+                {
+                  focus = Some([start, end]);
+                }
+              }
+            });
+        });
+      if let Some(ends) = focus {
+        let mut bounds = Bounds::from_points(ends).unwrap();
+        let center = bounds.center();
+        let half = 4.0 / item.units.factor();
+        bounds.include(Point::new(center.x - half, center.y - half));
+        bounds.include(Point::new(center.x + half, center.y + half));
+        self.workspace.focus_bounds = Some(item.world_bounds(bounds));
+        self.diagnostics.clear_selection();
+        self.interaction = None;
+      }
+    }
+    ui.separator();
   }
 
   fn focus_item(&mut self, index: usize) {
@@ -1128,6 +1262,7 @@ impl DxfCanvasApp {
         ui.horizontal(|ui| {
           let (icon, label) = match self.measurements.tool {
             Tool::Select => (Icon::Select, "Выбор"),
+            Tool::Align => (Icon::Focus, "Совместить"),
             Tool::Linear => (Icon::Linear, "Линейный"),
             Tool::Diameter => (Icon::Diameter, "Диаметр"),
             Tool::Radius => (Icon::Radius, "Радиус"),
@@ -1169,6 +1304,7 @@ impl DxfCanvasApp {
           ("Колесо", "Приблизить участок под курсором"),
             ("Средняя кнопка мыши", "Перемещать холст"),
           ("V · левая кнопка мыши", "Выбрать и двигать файл"),
+          ("M · Совместить", "Укажите точку на перемещаемом чертеже и точку на другом. Ctrl+Z в этом режиме возвращает чертёж на место."),
           ("Ctrl+колесо / угловые маркеры", "Масштабировать файл на холсте"),
           ("Круглый маркер справа", "Повернуть файл вокруг центра; Shift — шаг 45°"),
           ("L / D / R / G / A", "Линейный / диаметр / радиус / угол / площадь"),
@@ -1200,6 +1336,8 @@ impl DxfCanvasApp {
           if ui.button("Очистить").clicked() {
             if matches!(target, ClearTarget::Canvas) {
               self.items.clear(); self.world_bounds = None; self.selected_item = None;
+              self.workspace.origin = Default::default();
+              self.measurements.set_tool(Tool::Select);
               self.interaction = None; self.diagnostics.clear(); self.workspace.file_filter.clear();
             }
             self.measurements.clear();

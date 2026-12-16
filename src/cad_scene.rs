@@ -80,8 +80,37 @@ pub enum DrawStep {
   Hatch(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceNodeKind {
+  Vertex,
+  Center,
+  Control,
+  Fit,
+}
+
+#[derive(Clone, Debug)]
+pub struct SourceCurve {
+  pub kind: &'static str,
+  pub handle: u64,
+  pub nodes: Vec<(Point, SourceNodeKind)>,
+  pub arc_segments: Vec<usize>,
+  pub arc_path: bool,
+  pub closed: bool,
+  pub ends: Option<[Point; 2]>,
+}
+
+impl SourceCurve {
+  pub fn seam(&self) -> Option<[Point; 2]> {
+    let [start, end] = self.ends?;
+    Bounds::from_points([start])?;
+    Bounds::from_points([end])?;
+    (self.closed || start == end).then_some([start, end])
+  }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Appearance {
+  pub source_curves: std::collections::BTreeMap<usize, SourceCurve>,
   pub elevations: Vec<crate::elevation::ElevationObject>,
   pub layers: Vec<Layer>,
   pub styles: Vec<EntityStyle>,

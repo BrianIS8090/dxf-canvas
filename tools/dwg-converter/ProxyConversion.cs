@@ -200,6 +200,18 @@ public static class ProxyConversion
           Add(Text(doc, matrix, p));
           fill = false;
           break;
+        case ProxyText2 p:
+          // Строки уже декодированы библиотекой в кодировке DWG. Используем общую привязку текста к базовой линии.
+          Add(Text(doc, matrix, new ProxyUnicodeText2 {
+            Text = p.Text, StartPoint = p.StartPoint, Normal = p.Normal, TextDirection = p.TextDirection,
+            Height = p.Height, WidthFactor = p.WidthFactor, ObliqueAngle = p.ObliqueAngle,
+            TrackingPercentage = p.TrackingPercentage, IsBackwards = p.IsBackwards, IsUpsideDown = p.IsUpsideDown,
+            IsVertical = p.IsVertical, IsUnderlined = p.IsUnderlined, IsOverlined = p.IsOverlined,
+            FontDescriptor = new() { FontFilename = p.FontFilename ?? string.Empty, Typeface = string.Empty },
+            BigFontFilename = p.BigFontFilename ?? string.Empty
+          }, p.IsRaw));
+          fill = false;
+          break;
         case ProxyShell p:
           Shell(doc, p, matrix, Add);
           fill = false;
@@ -249,7 +261,7 @@ public static class ProxyConversion
     return new Arc { Center = ocs, Normal = n, Radius = radius * lu, StartAngle = Angle(a), EndAngle = Angle(b) };
   }
 
-  private static Entity Text(CadDocument doc, Matrix4 matrix, ProxyUnicodeText2 text)
+  private static Entity Text(CadDocument doc, Matrix4 matrix, ProxyUnicodeText2 text, bool literalLegacyText = false)
   {
     if (text.IsVertical) throw new NotSupportedException("Вертикальный текст требует отдельного преобразования");
     var x = Unit(text.TextDirection);
@@ -270,7 +282,8 @@ public static class ProxyConversion
       Filename = filename, BigFontFilename = text.BigFontFilename,
       TrueType = (font.IsBold ? FontFlags.Bold : FontFlags.Regular) | (font.IsItalic ? FontFlags.Italic : FontFlags.Regular)
     };
-    if (text.IsUnderlined || text.IsOverlined || Math.Abs(text.TrackingPercentage - 1) > 1e-9)
+    var escapePercents = literalLegacyText && text.Text.Contains("%%", StringComparison.Ordinal);
+    if (escapePercents || text.IsUnderlined || text.IsOverlined || Math.Abs(text.TrackingPercentage - 1) > 1e-9)
     {
       if (text.IsBackwards || text.IsUpsideDown) throw new NotSupportedException("Отражённый форматированный текст требует отдельного преобразования");
       // Префикс сохраняет указание на исходную базовую линию для собственного просмотрщика.
@@ -280,6 +293,7 @@ public static class ProxyConversion
       };
       var culture = System.Globalization.CultureInfo.InvariantCulture;
       var value = text.Text.Replace("\\", "\\\\").Replace("{", "\\{").Replace("}", "\\}");
+      if (escapePercents) value = value.Replace("%", "\\U+0025", StringComparison.Ordinal);
       var format = "\\T" + text.TrackingPercentage.ToString("G17", culture) + ";\\W" + (text.WidthFactor * sx / sy).ToString("G17", culture) + ";\\Q" + (text.ObliqueAngle * 180 / Math.PI).ToString("G17", culture) + ";";
       if (text.IsUnderlined) format += "\\L";
       if (text.IsOverlined) format += "\\O";

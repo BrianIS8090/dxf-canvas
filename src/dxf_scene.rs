@@ -199,6 +199,15 @@ pub fn extract(drawing: &Drawing, raw: &RawDxf) -> (Vec<Primitive>, Appearance, 
             }
           }
         }
+        if let Some([start, end]) = builder
+          .appearance
+          .source_curves
+          .get(&index)
+          .and_then(|source| source.seam())
+        {
+          bounds.include(start);
+          bounds.include(end);
+        }
         bounds.is_valid().then_some((index, bounds))
       }),
   ));
@@ -785,6 +794,14 @@ impl Builder<'_> {
           .appearance
           .draw_steps
           .extend((start..self.geometry.len()).map(DrawStep::Primitive));
+        if diagnostic
+          && let Some(source) = self
+            .geometry
+            .get(start)
+            .and_then(|primitive| crate::dxf_import::source_curve(entity, transform, primitive))
+        {
+          self.appearance.source_curves.insert(start, source);
+        }
         if self.unsupported > before_unsupported {
           let kind = self
             .source_kinds
@@ -817,6 +834,16 @@ impl Builder<'_> {
     for primitive in &self.geometry[starts.0..] {
       if let Some(value) = primitive.bounds() {
         bounds.include_bounds(value);
+      }
+      // Экранная ломаная может не проходить через крайнюю точку круговой дуги.
+      if let Primitive::Path { curves, .. } = primitive {
+        for curve in curves {
+          if let crate::geometry::MeasureCurve::Round(arc) = curve
+            && !arc.approximate
+          {
+            bounds.include_bounds(crate::planar::EdgeShape::Arc(*arc).bounds());
+          }
+        }
       }
     }
     for text in &self.appearance.texts[starts.1..] {

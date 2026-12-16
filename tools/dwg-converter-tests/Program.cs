@@ -76,6 +76,41 @@ var tests = new (string Name, Action Run)[] {
     var text=((Insert)doc.Entities.Single()).Block.Entities.OfType<MText>().Single();
     Check(text.Value.Contains(@"\T0.94999999999999996;") && text.Value.Contains(@"\L") && text.InsertPoint==new XYZ(1,2,3) && text.Style.Name.StartsWith("DWG_PROXY_BASELINE_"),"форматирование или привязка к базовой линии потеряны");
   }),
+  ("выноска со старым форматом текста сохраняет подпись и линию в DXF", () => {
+    var doc = new CadDocument();
+    var leader = new MultiLeader();
+    var line = new ProxyPolyline { Points = [new(0, 0, 0), new(1, 2, 0)] };
+    var text = new ProxyText2 {
+      Text = "Отметка 3", StartPoint = new(2, 3, 4), Normal = XYZ.AxisZ, TextDirection = XYZ.AxisY,
+      Height = 2.5, WidthFactor = 0.8, TrackingPercentage = 1, ObliqueAngle = 0.12,
+      FontFilename = "gbenor.shx", BigFontFilename = "gbcbig.shx"
+    };
+    leader.ProxyGeometries.AddRange([line, text]);
+    doc.Entities.Add(leader);
+    var report = ProxyConversion.Convert(doc);
+    Check(report.ReplacedCount == 1 && report.GeneratedCount == 2, "Выноска потеряна или заменена дважды");
+    using var output = new MemoryStream();
+    DxfWriter.Write(output, doc, false, new DxfWriterConfiguration());
+    using var input = new MemoryStream(output.ToArray());
+    var entities = DxfReader.Read(input).Entities.OfType<Insert>().Single().Block.Entities;
+    var written = entities.OfType<TextEntity>().Single();
+    Check(written.Value == text.Text && written.InsertPoint == text.StartPoint && written.Normal == text.Normal
+      && Math.Abs(written.Rotation - Math.PI / 2) < 1e-9 && written.Height == text.Height
+      && written.WidthFactor == text.WidthFactor && Math.Abs(written.ObliqueAngle - text.ObliqueAngle) < 1e-9,
+      "Содержимое или положение подписи выноски изменилось");
+    Check(written.Style.Filename == text.FontFilename && written.Style.BigFontFilename == text.BigFontFilename
+      && entities.OfType<Line>().Single().EndPoint == line.Points[1], "Потеряны шрифты или линия выноски");
+  }),
+  ("буквальный текст старой выноски не превращает %%d в знак градуса", () => {
+    var doc = new CadDocument();
+    Add(doc, new ProxyText2 {
+      Text = "%%d", TextDirection = XYZ.AxisX, Height = 2, WidthFactor = 1, TrackingPercentage = 1,
+      IsRaw = true, FontFilename = "arial.ttf"
+    });
+    ProxyConversion.Convert(doc);
+    var text = doc.Entities.OfType<Insert>().Single().Block.Entities.OfType<MText>().Single();
+    Check(text.Value.EndsWith(@"\U+0025\U+0025d", StringComparison.Ordinal), "Буквальные проценты не экранированы");
+  }),
   ("таблица и повторные вставки не удваивают преобразование", () => {
     var doc=new CadDocument(); var table=new TableEntity(new BlockRecord("ТелоТаблицы")) { InsertPoint=new(1000,2000,0), XScale=10,YScale=10 };
     table.ProxyGeometries.Add(new ProxyPolyline { Points=[new(10,20,0),new(15,20,0)] });

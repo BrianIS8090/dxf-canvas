@@ -214,6 +214,147 @@ fn extract_primitives(drawing: &Drawing) -> (Vec<Primitive>, usize) {
   (primitives, unsupported)
 }
 
+pub(crate) fn source_curve(
+  entity: &Entity,
+  transform: Transform2,
+  primitive: &Primitive,
+) -> Option<crate::cad_scene::SourceCurve> {
+  use crate::cad_scene::{SourceCurve, SourceNodeKind as Kind};
+  let Primitive::Path { points, closed, .. } = primitive else {
+    return None;
+  };
+  let start = *points.first()?;
+  let end = *points.last()?;
+  let mut source = SourceCurve {
+    kind: "",
+    handle: entity.common.handle.0,
+    nodes: Vec::new(),
+    arc_segments: Vec::new(),
+    arc_path: false,
+    closed: *closed,
+    ends: Some([start, end]),
+  };
+  let mut polyline = |name, vertices: &[(Point, f64)], combined: Transform2| {
+    source.kind = name;
+    source.nodes.extend(
+      vertices
+        .iter()
+        .map(|(p, _)| (combined.apply(*p), Kind::Vertex)),
+    );
+    let segments = vertices.len() - usize::from(!*closed);
+    source
+      .arc_segments
+      .extend(
+        vertices
+          .iter()
+          .take(segments)
+          .enumerate()
+          .filter_map(|(i, (_, bulge))| {
+            bulge_round(vertices[i].0, vertices[(i + 1) % vertices.len()].0, *bulge).map(|_| i)
+          }),
+      );
+    let first = source.nodes[0].0;
+    source.ends = Some([
+      first,
+      if *closed {
+        first
+      } else {
+        source.nodes[vertices.len() - 1].0
+      },
+    ]);
+  };
+  match &entity.specific {
+    EntityType::LwPolyline(poly) => polyline(
+      "Полилиния",
+      &poly
+        .vertices
+        .iter()
+        .map(|v| (point(v.x, v.y), v.bulge))
+        .collect::<Vec<_>>(),
+      transform.then(Transform2::ocs(
+        &poly.extrusion_direction,
+        entity.common.elevation,
+      )),
+    ),
+    EntityType::Polyline(poly) => {
+      let combined = if poly.flags & (8 | 16 | 64) == 0 {
+        transform.then(Transform2::ocs(&poly.normal, poly.location.z))
+      } else {
+        transform
+      };
+      polyline(
+        "Полилиния",
+        &poly
+          .vertices()
+          .map(|v| (point(v.location.x, v.location.y), v.bulge))
+          .collect::<Vec<_>>(),
+        combined,
+      );
+    }
+    EntityType::Arc(arc) => {
+      source.kind = "Дуга";
+      source.arc_path = true;
+      source.nodes.extend([
+        (start, Kind::Vertex),
+        (end, Kind::Vertex),
+        (
+          transform
+            .then(Transform2::ocs(&arc.normal, arc.center.z))
+            .apply(point(arc.center.x, arc.center.y)),
+          Kind::Center,
+        ),
+      ]);
+      // Начало и конец открытой дуги не становятся стыком из-за одного лишь малого радиуса.
+      if !closed {
+        source.ends = None;
+      }
+    }
+    EntityType::Circle(circle) => {
+      source.kind = "Окружность";
+      source.arc_path = true;
+      source.ends = None;
+      source.nodes.push((
+        transform
+          .then(Transform2::ocs(&circle.normal, circle.center.z))
+          .apply(point(circle.center.x, circle.center.y)),
+        Kind::Center,
+      ));
+    }
+    EntityType::Ellipse(ellipse) => {
+      source.kind = "Эллипс";
+      source.arc_path = true;
+      source.nodes.extend([
+        (start, Kind::Vertex),
+        (end, Kind::Vertex),
+        (
+          transform.apply(point(ellipse.center.x, ellipse.center.y)),
+          Kind::Center,
+        ),
+      ]);
+      if !closed {
+        source.ends = None;
+      }
+    }
+    EntityType::Spline(spline) => {
+      source.kind = "Сплайн";
+      source.nodes.extend(
+        spline
+          .control_points
+          .iter()
+          .map(|p| (transform.apply(point(p.x, p.y)), Kind::Control)),
+      );
+      source.nodes.extend(
+        spline
+          .fit_points
+          .iter()
+          .map(|p| (transform.apply(point(p.x, p.y)), Kind::Fit)),
+      );
+    }
+    _ => return None,
+  }
+  Some(source)
+}
+
 pub(crate) fn append_entity(
   drawing: &Drawing,
   entity: &Entity,
@@ -1043,6 +1184,29 @@ mod tests {
   fn ocs_accounts_for_elevation_and_normalizes_normal() {
     let projected = Transform2::ocs(&Vector::new(0.0, 2.0, 0.0), 7.0).apply(Point::new(10.0, 20.0));
     assert_eq!(projected, Point::new(-10.0, 7.0));
+  }
+
+  #[test]
+  fn inspection_uses_dxf_vertices_and_distinguishes_closed_curves_from_circles() {
+    let source = concat!(
+      "0\nSECTION\n2\nENTITIES\n",
+      "0\nLWPOLYLINE\n5\nA1\n90\n3\n70\n1\n10\n0\n20\n0\n42\n1\n10\n10\n20\n0\n10\n10\n20\n10\n",
+      "0\nCIRCLE\n5\nA2\n10\n30\n20\n30\n40\n5\n",
+      "0\nARC\n5\nA3\n10\n40\n20\n40\n40\n5\n50\n0\n51\n90\n",
+      "0\nENDSEC\n0\nEOF\n"
+    );
+    let drawing = Drawing::load(&mut std::io::Cursor::new(source.as_bytes())).unwrap();
+    let (primitives, scene, _) =
+      crate::dxf_scene::extract(&drawing, &crate::raw_dxf::RawDxf::parse(source));
+    let polyline = &scene.source_curves[&0];
+    assert_eq!(polyline.nodes.len(), 3);
+    assert_eq!(polyline.nodes[2].0, Point::new(10.0, 10.0));
+    assert_eq!(polyline.arc_segments, [0]);
+    assert!(matches!(&primitives[0], Primitive::Path { points, .. } if points.len() > 3));
+    assert_eq!(polyline.seam(), Some([Point::default(); 2]));
+    assert_eq!(scene.source_curves[&1].seam(), None);
+    assert_eq!(scene.source_curves[&2].seam(), None);
+    assert_eq!(scene.source_curves[&2].nodes[0].0, Point::new(45.0, 40.0));
   }
 
   #[test]

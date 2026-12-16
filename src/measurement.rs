@@ -2,10 +2,14 @@ use crate::geometry::{DrawingItem, MeasureCurve, Point, Primitive, RoundCurve, V
 use eframe::egui::Pos2;
 
 const SNAP_RADIUS: f32 = 10.0;
+const SEAM_PRIORITY: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapKind {
   Endpoint,
+  CurveStart,
+  CurveEnd,
+  CurveSeam,
   Midpoint,
   Center,
   Quadrant,
@@ -17,6 +21,9 @@ impl SnapKind {
   pub fn label(self) -> &'static str {
     match self {
       Self::Endpoint => "Конец",
+      Self::CurveStart => "Начало кривой",
+      Self::CurveEnd => "Конец кривой",
+      Self::CurveSeam => "Начало и конец кривой",
       Self::Midpoint => "Середина",
       Self::Center => "Центр",
       Self::Quadrant => "Квадрант",
@@ -96,22 +103,38 @@ fn snap_point_from(
   owner: Option<usize>,
   reference: Option<Point>,
 ) -> Option<Snap> {
+  search_snap(items, transform, pointer, owner, reference, None)
+}
+
+fn search_snap(
+  items: &[DrawingItem],
+  transform: ViewTransform,
+  pointer: Pos2,
+  owner: Option<usize>,
+  reference: Option<Point>,
+  moving: Option<Snap>,
+) -> Option<Snap> {
   let mut best = None;
   let mut best_score = f32::INFINITY;
   for (index, item) in items.iter().enumerate().rev() {
-    if owner.is_some_and(|owner| owner != index) {
+    if owner.is_some_and(|owner| owner != index) || moving.is_some_and(|snap| snap.item == index) {
       continue;
     }
+    // Для перпендикуляра переводим исходную точку в координаты целевого чертежа.
+    let reference = moving
+      .map(|snap| item.local_point(items[snap.item].world_point(snap.point)))
+      .or(reference);
     let local = item.local_point(transform.screen_to_world(pointer));
     let mut offer = |point: Point, kind: SnapKind, approximate: bool| {
       let distance = transform
         .world_to_screen(item.world_point(point))
         .distance(pointer);
       let score = distance
-        + if kind == SnapKind::Contour {
-          SNAP_RADIUS * 2.0
-        } else {
-          0.0
+        + match kind {
+          SnapKind::Contour => SNAP_RADIUS * 2.0,
+          // Стык выигрывает у практически совпадающей привязки, не перехватывая заметно более близкую точку.
+          SnapKind::CurveStart | SnapKind::CurveEnd | SnapKind::CurveSeam => -SEAM_PRIORITY,
+          _ => 0.0,
         };
       if distance <= SNAP_RADIUS && score < best_score {
         best_score = score;
@@ -127,6 +150,19 @@ fn snap_point_from(
       let primitive = &item.primitives[primitive_index];
       if !item.appearance.primitive_visible(primitive_index) {
         continue;
+      }
+      if let Some([start, end]) = item
+        .appearance
+        .source_curves
+        .get(&primitive_index)
+        .and_then(|source| source.seam())
+      {
+        if distance(start, end) <= 1.0e-9 {
+          offer(start, SnapKind::CurveSeam, false);
+        } else {
+          offer(start, SnapKind::CurveStart, false);
+          offer(end, SnapKind::CurveEnd, false);
+        }
       }
       match primitive {
         Primitive::Point(point) => offer(*point, SnapKind::Endpoint, false),
@@ -388,6 +424,7 @@ impl Dimension {
 pub enum Tool {
   #[default]
   Select,
+  Align,
   Linear,
   Diameter,
   Radius,
@@ -409,14 +446,21 @@ pub struct MeasurementState {
   pub completed: Vec<Dimension>,
   draft: Option<Draft>,
   pub notice: Option<String>,
+  align_history: Vec<(usize, Point)>,
 }
 
 impl MeasurementState {
   pub fn can_undo(&self) -> bool {
-    self.draft.is_some() || !self.completed.is_empty()
+    self.draft.is_some()
+      || if self.tool == Tool::Align {
+        !self.align_history.is_empty()
+      } else {
+        !self.completed.is_empty()
+      }
   }
 
   pub fn set_tool(&mut self, tool: Tool) {
+    self.align_history.clear();
     self.tool = tool;
     self.draft = None;
     self.notice = None;
@@ -436,6 +480,9 @@ impl MeasurementState {
     transform: ViewTransform,
     pointer: Pos2,
   ) -> Option<Snap> {
+    if self.tool == Tool::Align {
+      return search_snap(items, transform, pointer, None, None, self.start_snap());
+    }
     if !matches!(self.tool, Tool::Linear | Tool::Angle) {
       return None;
     }
@@ -464,6 +511,57 @@ impl MeasurementState {
       return None;
     }
     pick_round(items, transform, pointer, self.tool == Tool::Diameter)
+  }
+
+  pub fn align_click(
+    &mut self,
+    items: &mut [DrawingItem],
+    view: ViewTransform,
+    pointer: Pos2,
+  ) -> Option<usize> {
+    self.notice = None;
+    let Some(snap) = self.hover_snap(items, view, pointer) else {
+      self.notice = Some(
+        if self.start_snap().is_some() {
+          "Укажите привязку на другом чертеже · Esc — отмена"
+        } else {
+          "Укажите точку на видимой геометрии перемещаемого чертежа"
+        }
+        .into(),
+      );
+      return None;
+    };
+    let Some(anchor) = self.start_snap() else {
+      self.draft = Some(Draft::Start(snap));
+      return Some(snap.item);
+    };
+    let target = items[snap.item].world_point(snap.point);
+    let source = &mut items[anchor.item];
+    let current = source.world_point(anchor.point);
+    let offset = Point::new(
+      source.offset.x + (target.x - current.x),
+      source.offset.y + (target.y - current.y),
+    );
+    if !offset.x.is_finite() || !offset.y.is_finite() {
+      return None;
+    }
+    if offset != source.offset {
+      self.align_history.push((anchor.item, source.offset));
+      source.offset = offset;
+    }
+    self.draft = None;
+    self.notice = Some("Точки совмещены · Ctrl+Z — вернуть · Esc — к выбору".into());
+    Some(anchor.item)
+  }
+
+  pub fn undo_alignment(&mut self, items: &mut [DrawingItem]) -> Option<usize> {
+    self.notice = None;
+    if self.draft.take().is_some() {
+      return None;
+    }
+    let (index, offset) = self.align_history.pop()?;
+    items.get_mut(index)?.offset = offset;
+    Some(index)
   }
 
   pub fn click(&mut self, items: &[DrawingItem], transform: ViewTransform, pointer: Pos2) {
@@ -543,6 +641,9 @@ impl MeasurementState {
     transform: ViewTransform,
     pointer: Pos2,
   ) -> Option<Dimension> {
+    if self.tool == Tool::Align {
+      return None;
+    }
     match &self.draft {
       Some(Draft::Place(dimension)) => {
         let mut result = dimension.clone();
@@ -585,12 +686,15 @@ impl MeasurementState {
   }
 
   pub fn clear(&mut self) {
+    self.align_history.clear();
     self.notice = None;
     self.completed.clear();
     self.draft = None;
   }
 
   pub fn remove_item(&mut self, index: usize) {
+    self.align_history.clear();
+    self.notice = None;
     self.draft = None;
     self.completed.retain(|dimension| dimension.item != index);
     for dimension in &mut self.completed {
@@ -602,6 +706,8 @@ impl MeasurementState {
 
   pub fn hint(&self) -> &'static str {
     match (&self.draft, self.tool) {
+      (Some(Draft::Start(_)), Tool::Align) => "Укажите точку на другом чертеже · Esc — отмена",
+      (_, Tool::Align) => "Укажите точку на чертеже, который нужно переместить",
       (Some(Draft::Place(_)), _) => "Расположите размер и щёлкните · Esc — отмена",
       (Some(Draft::Start(_)), Tool::Angle) => {
         "Угол: выберите вершину (вторую точку) · Esc — отмена"
@@ -688,6 +794,185 @@ mod tests {
     let path = directory.path().join("measurement.dxf");
     drawing.save_file(&path).unwrap();
     crate::dxf_import::load_dxf(&path).unwrap()
+  }
+
+  #[test]
+  fn alignment_snaps_between_files_with_different_placement_and_can_undo() {
+    use dxf::entities::{Circle, Entity, EntityType};
+    let mut drawing = dxf::Drawing::new();
+    drawing.add_entity(Entity::new(EntityType::Circle(Circle {
+      center: dxf::Point::new(7.0, 11.0, 0.0),
+      radius: 6.0,
+      ..Default::default()
+    })));
+    let mut items = [imported(drawing.clone()), imported(drawing)];
+    items[0].rotation = crate::geometry::Rotation::new(0.7);
+    items[0].scale = 1.7;
+    items[0].offset = Point::new(-5.0, 10.0);
+    items[1].offset = Point::new(90.0, -20.0);
+    items[1].rotation = crate::geometry::Rotation::new(-0.9);
+    items[1].scale = 2.3;
+    let view = ViewTransform {
+      scale: 4.0,
+      origin: Pos2::new(200.0, 250.0),
+    };
+    let source = Point::new(13.0, 11.0);
+    let target = Point::new(7.0, 11.0);
+    let initial = items[0].offset;
+    let original_angle = items[0].rotation.radians();
+    let fixed = items[1].world_point(target);
+    let first = view.world_to_screen(items[0].world_point(source)) + Vec2::new(2.0, 1.0);
+    let second = view.world_to_screen(fixed) + Vec2::new(-3.0, 1.0);
+    let mut state = MeasurementState::default();
+    state.set_tool(Tool::Align);
+    assert_eq!(state.align_click(&mut items, view, first), Some(0));
+    assert!(state.hover_snap(&items, view, first).is_none());
+    assert_eq!(state.align_click(&mut items, view, first), None);
+    assert_eq!(items[0].offset, initial);
+    state.cancel();
+    assert!(state.start_snap().is_none());
+    state.align_click(&mut items, view, first);
+    items[1].appearance.layers[0].visible = false;
+    assert!(state.hover_snap(&items, view, second).is_none());
+    items[1].appearance.layers[0].visible = true;
+    assert_eq!(
+      state.hover_snap(&items, view, second).unwrap().kind,
+      SnapKind::Center
+    );
+    assert_eq!(state.align_click(&mut items, view, second), Some(0));
+    assert!(distance(items[0].world_point(source), fixed) < 1e-10);
+    assert_eq!(items[1].world_point(target), fixed);
+    assert_eq!(items[0].rotation.radians(), original_angle);
+    assert_eq!(items[0].scale, 1.7);
+    assert!(state.completed.is_empty());
+    state.undo_alignment(&mut items);
+    assert_eq!(items[0].offset, initial);
+  }
+
+  #[test]
+  fn alignment_projects_normal_in_target_coordinates_and_preserves_dimensions() {
+    use dxf::entities::{Entity, EntityType, Line};
+    let mut drawing = dxf::Drawing::new();
+    drawing.add_entity(Entity::new(EntityType::Line(Line::new(
+      dxf::Point::origin(),
+      dxf::Point::new(100.0, 0.0, 0.0),
+    ))));
+    let mut items = [imported(drawing.clone()), imported(drawing)];
+    items[1].rotation = crate::geometry::Rotation::new(0.9);
+    items[1].scale = 2.0;
+    let anchor_world = items[1].world_point(Point::new(28.0, 35.0));
+    items[0].offset = anchor_world;
+    let foot = items[1].world_point(Point::new(28.0, 0.0));
+    let view = ViewTransform {
+      scale: 3.0,
+      origin: Pos2::new(100.0, 250.0),
+    };
+    let mut state = MeasurementState::default();
+    state.completed.push(Dimension::linear(
+      0,
+      Point::default(),
+      Point::new(100.0, 0.0),
+      Point::new(50.0, 10.0),
+    ));
+    state.set_tool(Tool::Align);
+    state.align_click(&mut items, view, view.world_to_screen(anchor_world));
+    let cursor = view.world_to_screen(foot) + Vec2::new(1.0, 2.0);
+    assert_eq!(
+      state.hover_snap(&items, view, cursor).unwrap().kind,
+      SnapKind::Perpendicular
+    );
+    state.align_click(&mut items, view, cursor);
+    assert!(distance(items[0].world_point(Point::default()), foot) < 1e-9);
+    state.undo_alignment(&mut items);
+    assert!(distance(items[0].offset, anchor_world) < 1e-9);
+    assert_eq!(state.completed[0].value(), 100.0);
+    assert!(!state.can_undo());
+  }
+
+  #[test]
+  fn linear_dimension_uses_closed_ellipse_seam_after_layout_transform() {
+    use dxf::entities::{Ellipse, Entity, EntityType, Line};
+    let mut drawing = dxf::Drawing::new();
+    drawing.header.version = dxf::enums::AcadVersion::R2000;
+    let mut ellipse = Entity::new(EntityType::Ellipse(Ellipse {
+      major_axis: dxf::Vector::new(10.0, 0.0, 0.0),
+      minor_axis_ratio: 0.6,
+      start_parameter: 0.7,
+      end_parameter: 0.7 + std::f64::consts::TAU,
+      ..Default::default()
+    }));
+    ellipse.common.layer = "Контур".into();
+    drawing.add_entity(ellipse);
+    drawing.add_entity(Entity::new(EntityType::Line(Line::new(
+      dxf::Point::new(35.0, 10.0, 0.0),
+      dxf::Point::new(40.0, 10.0, 0.0),
+    ))));
+    let mut item = imported(drawing);
+    item.offset = Point::new(80.0, -20.0);
+    item.scale = 1.8;
+    item.rotation = crate::geometry::Rotation::new(0.5);
+    let view = ViewTransform {
+      scale: 4.0,
+      origin: Pos2::new(20.0, 200.0),
+    };
+    let start = Point::new(10.0 * 0.7_f64.cos(), 6.0 * 0.7_f64.sin());
+    let target = Point::new(35.0, 10.0);
+    let screen = |point| view.world_to_screen(item.world_point(point));
+    let cursor = screen(start) + Vec2::new(2.0, -1.0);
+    let mut state = MeasurementState::default();
+    state.set_tool(Tool::Linear);
+    let items = std::slice::from_ref(&item);
+    let snap = state.hover_snap(items, view, cursor).unwrap();
+    assert_eq!(snap.kind.label(), "Начало и конец кривой");
+    assert!(distance(snap.point, start) < 1e-9);
+    state.click(items, view, cursor);
+    state.click(items, view, screen(target));
+    state.click(items, view, screen(Point::new(20.0, 20.0)));
+    assert!((state.completed[0].value() - distance(start, target)).abs() < 1e-9);
+    item
+      .appearance
+      .layers
+      .iter_mut()
+      .find(|layer| layer.name == "Контур")
+      .unwrap()
+      .visible = false;
+    assert!(state.hover_snap(&[item], view, cursor).is_none());
+  }
+
+  #[test]
+  fn separate_ends_of_a_closed_spline_are_individual_angle_snaps() {
+    use dxf::entities::{Entity, EntityType, Spline};
+    let mut drawing = dxf::Drawing::new();
+    drawing.header.version = dxf::enums::AcadVersion::R2000;
+    drawing.add_entity(Entity::new(EntityType::Spline(Spline {
+      flags: 1,
+      degree_of_curve: 2,
+      control_points: vec![
+        dxf::Point::origin(),
+        dxf::Point::new(0.0, 20.0, 0.0),
+        dxf::Point::new(20.0, 10.0, 0.0),
+      ],
+      knot_values: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+      ..Default::default()
+    })));
+    let item = imported(drawing);
+    let view = ViewTransform {
+      scale: 4.0,
+      origin: Pos2::ZERO,
+    };
+    let mut state = MeasurementState::default();
+    state.set_tool(Tool::Angle);
+    for (point, kind) in [
+      (Point::default(), SnapKind::CurveStart),
+      (Point::new(20.0, 10.0), SnapKind::CurveEnd),
+    ] {
+      let pointer = view.world_to_screen(item.world_point(point)) + Vec2::new(1.0, 1.0);
+      let snap = state
+        .hover_snap(std::slice::from_ref(&item), view, pointer)
+        .unwrap();
+      assert_eq!(snap.kind, kind);
+      assert_eq!(snap.point, point);
+    }
   }
 
   #[test]

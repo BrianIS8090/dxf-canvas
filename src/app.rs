@@ -25,6 +25,8 @@ const RESIZE_HANDLE_SIZE: f32 = 9.0;
 const ROTATION_HANDLE_RADIUS: f32 = 10.0;
 const DEFAULT_LABEL_FONT_SIZE: f32 = 16.0;
 
+mod geometry_ui;
+mod origin;
 mod workspace_ui;
 
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +173,9 @@ impl DxfCanvasApp {
   }
 
   fn perform_layout(&mut self, canvas_rect: Rect) {
+    if self.measurements.tool == Tool::Align {
+      self.measurements.set_tool(Tool::Align);
+    }
     let aspect = (canvas_rect.width() / canvas_rect.height().max(1.0)) as f64;
     self.world_bounds = arrange(&mut self.items, aspect);
     self.needs_layout = false;
@@ -281,9 +286,18 @@ impl DxfCanvasApp {
             self.zoom_at(pointer, canvas_rect, (scroll * 0.0025).exp());
           }
           if primary_pressed {
-            self
-              .measurements
-              .click(&self.items, self.transform(canvas_rect), pointer);
+            let view = self.transform(canvas_rect);
+            if self.measurements.tool == Tool::Align {
+              if let Some(index) = self
+                .measurements
+                .align_click(&mut self.items, view, pointer)
+              {
+                self.selected_item = Some(index);
+                self.recalculate_world_bounds();
+              }
+            } else {
+              self.measurements.click(&self.items, view, pointer);
+            }
           }
         }
         if ui.input(|input| input.pointer.button_pressed(PointerButton::Secondary)) {
@@ -505,6 +519,7 @@ impl DxfCanvasApp {
     } else {
       let transform = self.transform(rect);
       let painter = painter.with_clip_rect(rect);
+      let mut labels = Vec::new();
       for (index, item) in self.items.iter().enumerate() {
         draw_item(
           &painter,
@@ -513,11 +528,26 @@ impl DxfCanvasApp {
           rect,
           self.selected_item == Some(index) && self.measurements.tool == Tool::Select,
           self.label_font_size,
+          &mut labels,
         );
       }
       if self.diagnostics.enabled {
         for (item, report) in self.items.iter().zip(&self.diagnostics.reports) {
           paint_report(&painter, item, report, transform, self.diagnostics.filter);
+        }
+      }
+      if let Some(index) = self.selected_item
+        && let Some(item) = self.items.get(index)
+      {
+        self
+          .workspace
+          .origin
+          .paint(&painter, index, item, transform);
+        if self.workspace.show_source_geometry {
+          geometry_ui::paint_source(&painter, item, transform);
+        }
+        if self.workspace.show_curve_seams {
+          geometry_ui::paint_seams(&painter, item, transform);
         }
       }
       for dimension in &self.measurements.completed {
@@ -551,10 +581,24 @@ impl DxfCanvasApp {
             true,
           );
         }
-        if let Some(snap) = self
+        let hover = self
           .measurements
-          .hover_snap(&self.items, transform, pointer)
+          .hover_snap(&self.items, transform, pointer);
+        if self.measurements.tool == Tool::Align
+          && let Some(anchor) = self.measurements.start_snap()
         {
+          let target = hover
+            .map(|snap| transform.world_to_screen(self.items[snap.item].world_point(snap.point)));
+          geometry_ui::paint_alignment(
+            &painter,
+            &self.items[anchor.item],
+            transform,
+            anchor.point,
+            target,
+            pointer,
+          );
+        }
+        if let Some(snap) = hover {
           paint_snap(&painter, snap, &self.items[snap.item], transform);
         }
         if let Some(pick) = self
@@ -615,8 +659,12 @@ impl DxfCanvasApp {
   }
 
   fn remove_item(&mut self, index: usize) {
+    self.workspace.origin.invalidate();
     self.measurements.remove_item(index);
     self.items.remove(index);
+    if self.items.len() < 2 && self.measurements.tool == Tool::Align {
+      self.measurements.set_tool(Tool::Select);
+    }
     if index < self.diagnostics.reports.len() {
       self.diagnostics.reports.remove(index);
     }
@@ -631,6 +679,17 @@ impl DxfCanvasApp {
     if self.items.is_empty() {
       self.needs_layout = false;
       self.needs_fit = false;
+    }
+  }
+
+  fn undo_active_tool(&mut self) {
+    if self.measurements.tool == Tool::Align {
+      if let Some(index) = self.measurements.undo_alignment(&mut self.items) {
+        self.selected_item = Some(index);
+        self.recalculate_world_bounds();
+      }
+    } else {
+      self.measurements.undo();
     }
   }
 
@@ -663,17 +722,20 @@ impl DxfCanvasApp {
       if context.input_mut(|input| {
         input.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, egui::Key::Z))
       }) {
-        self.measurements.undo();
+        self.undo_active_tool();
       }
       for (key, tool) in [
         (egui::Key::V, Tool::Select),
+        (egui::Key::M, Tool::Align),
         (egui::Key::L, Tool::Linear),
         (egui::Key::D, Tool::Diameter),
         (egui::Key::R, Tool::Radius),
         (egui::Key::G, Tool::Angle),
         (egui::Key::A, Tool::Region),
       ] {
-        if context.input(|input| input.modifiers == Modifiers::NONE && input.key_pressed(key)) {
+        if (tool != Tool::Align || self.items.len() >= 2)
+          && context.input(|input| input.modifiers == Modifiers::NONE && input.key_pressed(key))
+        {
           self.measurements.set_tool(tool);
           self.interaction = None;
         }
@@ -778,6 +840,7 @@ fn draw_item(
   canvas_rect: Rect,
   selected: bool,
   font_size: f32,
+  labels: &mut Vec<Rect>,
 ) {
   crate::cad_render::paint(painter, item, transform);
 
@@ -791,8 +854,31 @@ fn draw_item(
   let min_label_x = canvas_rect.left() + 6.0;
   let max_label_x = (canvas_rect.right() - galley.size().x - 6.0).max(min_label_x);
   let label_x = screen_left.x.clamp(min_label_x, max_label_x);
-  let label_pos = egui::pos2(label_x, screen_left.y - galley.size().y - 9.0);
-  let background = Rect::from_min_size(label_pos, galley.size()).expand2(Vec2::new(5.0, 3.0));
+  let mut label_pos = egui::pos2(label_x, screen_left.y - galley.size().y - 9.0);
+  let mut background = Rect::from_min_size(label_pos, galley.size()).expand2(Vec2::new(5.0, 3.0));
+  // При наложении чертежей разводим подписи по высоте.
+  if canvas_rect.intersects(background) {
+    let original = background;
+    for _ in 0..labels.len() {
+      let Some(previous) = labels.iter().find(|r| r.intersects(background)) else {
+        break;
+      };
+      background =
+        background.translate(egui::vec2(0.0, previous.top() - background.bottom() - 3.0));
+    }
+    if background.top() < canvas_rect.top() {
+      background = original;
+      for _ in 0..labels.len() {
+        let Some(previous) = labels.iter().find(|r| r.intersects(background)) else {
+          break;
+        };
+        background =
+          background.translate(egui::vec2(0.0, previous.bottom() - background.top() + 3.0));
+      }
+    }
+    label_pos += background.min - original.min;
+    labels.push(background);
+  }
   painter.rect_filled(background, 3.0, Palette::get(painter.ctx()).panel);
   painter.galley(label_pos, galley, Palette::get(painter.ctx()).text);
 
@@ -1415,6 +1501,7 @@ mod tests {
               Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
               false,
               font_size,
+              &mut Vec::new(),
             );
           }
         });
