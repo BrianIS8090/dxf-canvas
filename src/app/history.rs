@@ -1,6 +1,7 @@
 use super::space_dimensions::InactiveDimensions;
 use super::*;
-use crate::measurement::Dimension;
+use crate::geometry::LengthUnit;
+use crate::measurement::{Dimension, DimensionKind};
 use std::collections::VecDeque;
 
 const STEP_LIMIT: usize = 96;
@@ -161,6 +162,13 @@ enum Action {
   Layers(usize, LayerMask, Option<usize>),
   Dimension,
   ClearDimensions(Vec<Dimension>, InactiveDimensions),
+  Units {
+    index: usize,
+    previous: LengthUnit,
+    offset: Point,
+    regions: Vec<(usize, Dimension)>,
+    inactive: InactiveDimensions,
+  },
   Space {
     index: usize,
     previous: usize,
@@ -338,6 +346,55 @@ impl DxfCanvasApp {
         .push(Action::ClearDimensions(completed, inactive));
     }
     self.measurements.clear();
+  }
+
+  pub(super) fn change_units(&mut self, index: usize, units: LengthUnit) {
+    if self
+      .items
+      .get(index)
+      .is_none_or(|item| item.units == units || !item.is_visible())
+    {
+      return;
+    }
+    self.finish_motion();
+    let item = &mut self.items[index];
+    let previous = item.units;
+    let offset = item.offset;
+    let pivot = item.canvas_bounds().center();
+    let world = item.world_point(pivot);
+    item.set_units_keeping_center(units);
+    item.restore_anchor(pivot, world);
+    let mut regions = Vec::new();
+    let mut inactive = InactiveDimensions::new();
+    if previous.factor() != units.factor() {
+      // Смена допуска может открыть стык или объединить разные уровни Z.
+      // Позиции возвращаем вместе с результатами при отмене, включая другие листы.
+      let is_region = |d: &Dimension| matches!(d.kind, DimensionKind::Region(_));
+      let mut position = 0;
+      self.measurements.completed.retain(|dimension| {
+        let remove = dimension.item == index && is_region(dimension);
+        if remove {
+          regions.push((position, dimension.clone()));
+        }
+        position += 1;
+        !remove
+      });
+      self.inactive_dimensions.retain(|&key, dimensions| {
+        if key.0 == index && dimensions.iter().any(is_region) {
+          inactive.insert(key, dimensions.clone());
+          dimensions.retain(|d| !is_region(d));
+        }
+        !dimensions.is_empty()
+      });
+    }
+    self.history.push(Action::Units {
+      index,
+      previous,
+      offset,
+      regions,
+      inactive,
+    });
+    self.visibility_changed();
   }
 
   pub(super) fn switch_space(&mut self, index: usize, space: usize) -> Result<(), String> {
@@ -654,6 +711,20 @@ impl DxfCanvasApp {
       Action::ClearDimensions(dimensions, inactive) => {
         self.measurements.completed = dimensions;
         self.inactive_dimensions = inactive;
+      }
+      Action::Units {
+        index,
+        previous,
+        offset,
+        regions,
+        inactive,
+      } => {
+        self.items[index].units = previous;
+        self.items[index].offset = offset;
+        self.restore_dimensions(regions);
+        self.inactive_dimensions.extend(inactive);
+        self.visibility_changed();
+        return;
       }
       Action::Space {
         index,
