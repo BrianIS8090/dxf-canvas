@@ -449,6 +449,15 @@ pub struct MeasurementState {
 }
 
 impl MeasurementState {
+  pub fn has_draft(&self) -> bool {
+    self.draft.is_some()
+  }
+
+  pub fn take_alignment(&mut self) -> Option<(usize, Point)> {
+    self.align_history.pop()
+  }
+
+  #[cfg(test)]
   pub fn can_undo(&self) -> bool {
     self.draft.is_some()
       || if self.tool == Tool::Align {
@@ -553,12 +562,13 @@ impl MeasurementState {
     Some(anchor.item)
   }
 
+  #[cfg(test)]
   pub fn undo_alignment(&mut self, items: &mut [DrawingItem]) -> Option<usize> {
     self.notice = None;
     if self.draft.take().is_some() {
       return None;
     }
-    let (index, offset) = self.align_history.pop()?;
+    let (index, offset) = self.take_alignment()?;
     items.get_mut(index)?.offset = offset;
     Some(index)
   }

@@ -194,6 +194,25 @@ mod tests {
   }
 
   #[test]
+  fn workspace_scale_buttons_undo_each_click_and_skip_unchanged_values() {
+    let mut app = super::super::tests::focus_test_app();
+    app.diagnostics.clear();
+    app.measurements.set_tool(Tool::Select);
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    for label in ["Увеличить деталь", "Увеличить деталь", "100%", "100%"]
+    {
+      click_label(&mut app, &context, 1280.0, label);
+    }
+    assert_eq!(app.items[0].scale, 1.0);
+    for scale in [1.21, 1.1, 1.0] {
+      click_label(&mut app, &context, 1280.0, "Отменить");
+      assert!((app.items[0].scale - scale).abs() < 1e-8);
+      assert_eq!(app.measurements.completed.len(), 1);
+    }
+  }
+
+  #[test]
   fn inspector_tabs_preserve_active_measurement_and_completed_dimensions() {
     for width in [760.0, 1280.0] {
       let mut app = super::super::tests::focus_test_app();
@@ -441,7 +460,7 @@ pub(super) struct WorkspaceUi {
   pub(super) help_open: bool,
   clear_target: Option<ClearTarget>,
   inspector_visible: bool,
-  focus_bounds: Option<Bounds>,
+  pub(super) focus_bounds: Option<Bounds>,
   pub(super) theme_dirty: bool,
   pub(super) show_source_geometry: bool,
   pub(super) show_curve_seams: bool,
@@ -683,25 +702,19 @@ impl DxfCanvasApp {
             ))
             .clicked()
             {
+              self.finish_motion();
               self.measurements.set_tool(tool);
               self.interaction = None;
             }
           }
           ui.separator();
-          if icon_button(
-            ui,
-            Icon::Undo,
-            "Отменить",
-            false,
-            self.measurements.can_undo(),
-            false,
-          )
-          .on_hover_text(if self.measurements.tool == Tool::Align {
-            "Ctrl+Z · Отменить выбор точки или последнее совмещение"
-          } else {
-            "Ctrl+Z · Отменить текущий или последний размер"
-          })
-          .clicked()
+          if icon_button(ui, Icon::Undo, "Отменить", false, self.can_undo(), false)
+            .on_hover_text(if self.measurements.has_draft() {
+              "Ctrl+Z · Отменить текущее построение"
+            } else {
+              "Ctrl+Z · Отменить последнее действие на холсте"
+            })
+            .clicked()
           {
             self.undo_active_tool();
           }
@@ -838,7 +851,7 @@ impl DxfCanvasApp {
     let query = self.workspace.file_filter.trim().to_lowercase();
     let mut remove = None;
     let mut focus = None;
-    let mut changed = false;
+    let mut scale_change = None;
     let mut matches = 0;
     egui::ScrollArea::vertical()
       .id_salt("file_list")
@@ -965,37 +978,35 @@ impl DxfCanvasApp {
                 }
                 ui.separator();
                 ui.label(RichText::new("Масштаб на холсте").small().strong());
+                let mut scale = item.scale;
                 ui.horizontal(|ui| {
                   if ui
                     .add(
-                      egui::Slider::new(&mut item.scale, MIN_ITEM_SCALE..=MAX_ITEM_SCALE)
+                      egui::Slider::new(&mut scale, MIN_ITEM_SCALE..=MAX_ITEM_SCALE)
                         .logarithmic(true)
                         .show_value(false),
                     )
                     .changed()
                   {
-                    changed = true;
+                    scale_change = Some((index, scale, true));
                   }
-                  ui.label(format!("{:.0}%", item.scale * 100.0));
+                  ui.label(format!("{:.0}%", scale * 100.0));
                 });
                 ui.horizontal(|ui| {
                   if icon_button(ui, Icon::Minus, "Уменьшить деталь", false, true, false)
                     .on_hover_text("Уменьшить деталь на холсте")
                     .clicked()
                   {
-                    item.scale = (item.scale / 1.1).max(MIN_ITEM_SCALE);
-                    changed = true;
+                    scale_change = Some((index, (item.scale / 1.1).max(MIN_ITEM_SCALE), false));
                   }
                   if ui.button("100%").clicked() {
-                    item.scale = 1.0;
-                    changed = true;
+                    scale_change = Some((index, 1.0, false));
                   }
                   if icon_button(ui, Icon::Plus, "Увеличить деталь", false, true, false)
                     .on_hover_text("Увеличить деталь на холсте")
                     .clicked()
                   {
-                    item.scale = (item.scale * 1.1).min(MAX_ITEM_SCALE);
-                    changed = true;
+                    scale_change = Some((index, (item.scale * 1.1).min(MAX_ITEM_SCALE), false));
                   }
                 });
                 ui.label(
@@ -1021,11 +1032,19 @@ impl DxfCanvasApp {
           ui.label("Файлы не найдены. Измените или сбросьте поиск.");
         }
       });
-    if changed {
+    if let Some((index, scale, slider)) = scale_change {
+      self.begin_motion(index, history::Gesture::Slider);
+      self.items[index].scale = scale;
+      if !slider {
+        self.finish_motion();
+      }
       if self.measurements.tool == Tool::Align {
         self.measurements.set_tool(Tool::Align);
       }
       self.recalculate_world_bounds();
+    }
+    if !ui.input(|input| input.pointer.button_down(PointerButton::Primary)) {
+      self.finish_slider();
     }
     if let Some(index) = focus {
       self.focus_item(index);
@@ -1307,11 +1326,11 @@ impl DxfCanvasApp {
           ("Колесо", "Приблизить участок под курсором"),
             ("Средняя кнопка мыши", "Перемещать холст"),
           ("V · левая кнопка мыши", "Выбрать и двигать файл"),
-          ("M · Совместить", "Укажите точку на перемещаемом чертеже и точку на другом. Ctrl+Z в этом режиме возвращает чертёж на место."),
+          ("M · Совместить", "Укажите точку на перемещаемом чертеже и точку на другом."),
           ("Ctrl+колесо / угловые маркеры", "Масштабировать файл на холсте"),
           ("Круглый маркер справа", "Повернуть файл вокруг центра; Shift — шаг 45°"),
           ("L / D / R / G / A", "Линейный / диаметр / радиус / угол / площадь"),
-          ("Ctrl+Z", "Отменить текущий или последний размер"), ("Esc", "Отменить построение; повторно — вернуться к выбору"),
+          ("Ctrl+Z", "Отменить незавершённое построение или последнее действие на холсте"), ("Esc", "Отменить построение; повторно — вернуться к выбору"),
         ] { ui.horizontal_wrapped(|ui| { ui.label(RichText::new(key).strong()); ui.label(action); }); }
         ui.separator();
         ui.heading("Привязки");
@@ -1338,12 +1357,16 @@ impl DxfCanvasApp {
           if ui.button("Оставить").clicked() { self.workspace.clear_target = None; }
           if ui.button("Очистить").clicked() {
             if matches!(target, ClearTarget::Canvas) {
+              self.history = Default::default();
               self.items.clear(); self.world_bounds = None; self.selected_item = None;
               self.workspace.origin = Default::default();
               self.measurements.set_tool(Tool::Select);
               self.interaction = None; self.diagnostics.clear(); self.workspace.file_filter.clear();
+              self.workspace.focus_bounds = None;
+              self.measurements.clear();
+            } else {
+              self.clear_dimensions();
             }
-            self.measurements.clear();
             self.workspace.clear_target = None;
           }
         });
