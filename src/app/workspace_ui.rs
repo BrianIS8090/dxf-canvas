@@ -210,6 +210,17 @@ mod tests {
   #[test]
   fn icon_tools_sidebar_and_undo_remain_operable_in_a_narrow_window() {
     let mut app = super::super::tests::focus_test_app();
+    // Создаём новый размер через обычную команду, чтобы кнопка отменяла действие пользователя.
+    app.measurements.completed.clear();
+    let view = ViewTransform::new(4.0, Pos2::ZERO);
+    for point in [
+      Point::new(20.0, 30.0),
+      Point::new(30.0, 30.0),
+      Point::new(25.0, 40.0),
+    ] {
+      app.measurement_click(view, view.world_to_screen(app.items[1].world_point(point)));
+    }
+    assert!(app.can_undo());
     let context = egui::Context::default();
     configure_fonts_and_style(&context);
     for (label, tool) in [

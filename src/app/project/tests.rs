@@ -772,3 +772,334 @@ fn project_roundtrip_public_drawings_with_mixed_formats_and_large_coordinates() 
     assert_eq!(before.primitives.len(), after.primitives.len());
   }
 }
+
+// Воспроизводим очередь и горячую клавишу так же, как при работе в окне.
+fn import_drawings(app: &mut DxfCanvasApp, paths: Vec<PathBuf>) {
+  app.add_paths(paths);
+  wait_for_background(app);
+  assert!(app.errors.is_empty(), "{:?}", app.errors);
+}
+
+fn wait_for_background(app: &mut DxfCanvasApp) {
+  let context = egui::Context::default();
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+  while app.imports.is_busy() || app.checking.is_busy() {
+    if !app.checking.is_busy() {
+      app.poll_imports(&context);
+    }
+    if let Some(result) = app.checking.poll(&context, &app.items) {
+      app.diagnostics.reports = result.unwrap();
+    }
+    assert!(std::time::Instant::now() < deadline);
+    std::thread::sleep(std::time::Duration::from_millis(1));
+  }
+}
+
+fn ctrl_z(app: &mut DxfCanvasApp, context: &egui::Context) {
+  let _ = frame(
+    app,
+    context,
+    vec![
+      Event::ModifiersChanged(Modifiers::CTRL),
+      key(Key::Z, Modifiers::CTRL),
+    ],
+  );
+  let _ = frame(
+    app,
+    context,
+    vec![
+      Event::Key {
+        key: Key::Z,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::CTRL,
+      },
+      Event::ModifiersChanged(Modifiers::NONE),
+    ],
+  );
+  wait_for_background(app);
+}
+
+fn captured(app: &DxfCanvasApp) -> Vec<u8> {
+  serde_json::to_vec(&Workspace::capture(app).unwrap()).unwrap()
+}
+
+fn verify_reopened(app: &DxfCanvasApp, dir: &Path) {
+  let expected = captured(app);
+  for (name, kind) in [
+    ("Сохранённый.dxfcanvas", Kind::Project),
+    ("Сеанс.dxfcanvas", Kind::Session),
+  ] {
+    let path = dir.join(name);
+    storage::write(
+      &path,
+      kind,
+      None,
+      Workspace::capture(app).unwrap(),
+      &AtomicBool::new(false),
+      |_| {},
+    )
+    .unwrap();
+    let mut opened = empty(dir.join("Сеанс.dxfcanvas"));
+    restore(&mut opened, &path).unwrap();
+    wait_for_background(&mut opened);
+    assert_eq!(captured(&opened), expected);
+  }
+}
+
+#[test]
+fn project_reimport_undo_returns_one_original_with_both_spaces_and_remaps_neighbors() {
+  let context = egui::Context::default();
+  for (original, selected_after, expected) in [
+    (0, None, 0),
+    (1, None, 1),
+    (1, Some(1), 2),
+    (0, Some(2), 0),
+    (0, Some(3), 3),
+  ] {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = workspace(dir.path());
+    let source = app.items[0].path.clone();
+    let neighbor = app.items[1].path.clone();
+    let initial = app.items[0].primitives.as_ptr();
+    let offset = app.items[0].offset;
+    let rotation = app.items[0].rotation.radians();
+    let label = app.items[0].name.clone();
+    let added = drawing(dir.path(), "Восток", 11);
+    let last = drawing(dir.path(), "Запад", 13);
+    app.diagnostics.enabled = true;
+    app.diagnostics.options.file = Some(original);
+    app.remove_item(0);
+    wait_for_background(&mut app);
+    let same = source.parent().unwrap().join(".").join("Пластина.dxf");
+    #[cfg(windows)]
+    let same = same.with_file_name("пластина.DXF");
+    import_drawings(
+      &mut app,
+      vec![added.clone(), same, source.clone(), last.clone()],
+    );
+    assert_eq!(app.items.len(), 4);
+    if let Some(index) = selected_after {
+      app.diagnostics.options.file = Some(index);
+    }
+    ctrl_z(&mut app, &context);
+    assert_eq!(
+      app.items.len(),
+      4,
+      "Повторная загрузка не должна оставлять дубль"
+    );
+    assert_eq!(
+      app.items.iter().map(|item| &item.path).collect::<Vec<_>>(),
+      [&source, &neighbor, &added, &last]
+    );
+    assert_eq!(app.items[0].primitives.as_ptr(), initial);
+    assert_eq!(app.items[0].name, label);
+    assert_eq!(app.items[0].offset, offset);
+    assert_eq!(app.items[0].rotation.radians(), rotation);
+    assert_eq!(app.items[0].scale, 1.4);
+    assert_eq!(app.items[0].units.dxf_code(), 1);
+    assert_eq!(app.items[0].appearance.spaces.active, 1);
+    assert!(
+      app.items[0]
+        .space_appearance(0)
+        .unwrap()
+        .layer_isolation
+        .is_some()
+    );
+    assert_eq!(app.dimensions_for_space(0, 0).count(), 1);
+    assert_eq!(app.dimensions_for_space(0, 1).count(), 2);
+    assert_eq!(
+      app
+        .measurements
+        .completed
+        .iter()
+        .map(|d| d.item)
+        .collect::<Vec<_>>(),
+      [1, 0, 0, 1]
+    );
+    assert_eq!(app.diagnostics.options.file, Some(expected));
+    assert_eq!(app.selected_item, Some(0));
+    assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [0]);
+    verify_reopened(&app, dir.path());
+    // У предыдущего действия прежняя нумерация. Отмена изоляции не затрагивает размеры.
+    ctrl_z(&mut app, &context);
+    assert_eq!(app.visible_file_indices().count(), 4);
+    assert_eq!(app.diagnostics.reports.len(), 4);
+    for (index, report) in app.diagnostics.reports.iter().enumerate() {
+      assert_eq!(report.skipped, index != expected);
+    }
+    assert_eq!(app.dimensions_for_space(0, 0).count(), 1);
+    assert_eq!(app.dimensions_for_space(0, 1).count(), 2);
+  }
+}
+
+#[test]
+fn project_reimport_multiple_removals_and_repeated_source_undo_in_reverse_order() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut app = workspace(dir.path());
+  let initial = captured(&app);
+  let first = app.items[0].path.clone();
+  let second = app.items[1].path.clone();
+  app.remove_item(0);
+  app.remove_item(0);
+  import_drawings(&mut app, vec![first.clone(), second.clone()]);
+  app.remove_item(0);
+  import_drawings(&mut app, vec![first.clone()]);
+  let context = egui::Context::default();
+  for expected in [[&first, &second], [&second, &first], [&first, &second]] {
+    ctrl_z(&mut app, &context);
+    assert_eq!(
+      app.items.iter().map(|item| &item.path).collect::<Vec<_>>(),
+      expected
+    );
+    verify_reopened(&app, dir.path());
+  }
+  assert_eq!(captured(&app), initial);
+}
+
+#[test]
+fn project_reimport_changed_source_keeps_current_revision_and_stops_earlier_undo() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut app = workspace(dir.path());
+  let path = app.items[0].path.clone();
+  let prior_stamp = app.items[0].appearance.spaces.source;
+  let old = path.metadata().unwrap();
+  app.remove_item(0);
+  drawing(dir.path(), "Юг", 17);
+  fs::OpenOptions::new()
+    .write(true)
+    .open(&path)
+    .unwrap()
+    .set_modified(old.modified().unwrap())
+    .unwrap();
+  assert_eq!(old.len(), path.metadata().unwrap().len());
+  assert_eq!(
+    old.modified().unwrap(),
+    path.metadata().unwrap().modified().unwrap()
+  );
+  let added = drawing(dir.path(), "Восток", 11);
+  import_drawings(&mut app, vec![added, path.clone()]);
+  let stamp = app.items[2].appearance.spaces.source;
+  assert_ne!(prior_stamp, stamp);
+  assert_eq!(
+    stamp,
+    Some(crate::source_stamp::SourceStamp::read(&path, &AtomicBool::new(false)).unwrap())
+  );
+  app.diagnostics.options.file = Some(2);
+  let current = captured(&app);
+  let vertices = app.items[2].primitives.as_ptr();
+  let context = egui::Context::default();
+  ctrl_z(&mut app, &context);
+  assert_eq!(app.items.len(), 3);
+  assert_eq!(app.items[2].primitives.as_ptr(), vertices);
+  assert_eq!(app.items[2].appearance.spaces.source, stamp);
+  let view = crate::geometry::ViewTransform::new(2.0, egui::Pos2::ZERO);
+  let pointer = view.world_to_screen(app.items[2].world_point(Point::new(47.0, 30.0)));
+  let circle = crate::measurement::pick_round(&app.items, view, pointer, true).unwrap();
+  assert_eq!(circle.item, 2);
+  assert_eq!(circle.curve.radius, 17.0);
+  assert!(app.errors.iter().any(|error| error.contains("измен")
+    && error.contains("размер")
+    && error.contains("Пластина")));
+  assert!(!app.can_undo());
+  for _ in 0..3 {
+    ctrl_z(&mut app, &context);
+    assert_eq!(captured(&app), current);
+  }
+  assert_eq!(app.dimensions_for_space(2, 0).count(), 0);
+  assert_eq!(app.dimensions_for_space(2, 1).count(), 0);
+  assert_eq!(app.dimensions_for_space(0, 0).count(), 2);
+  app.change_files(FileChange::Hide(2));
+  assert!(app.can_undo());
+  ctrl_z(&mut app, &context);
+  assert_eq!(captured(&app), current);
+  assert!(!app.can_undo());
+  verify_reopened(&app, dir.path());
+}
+
+#[test]
+fn project_reimport_duplicate_path_is_still_rejected_before_activation() {
+  let dir = tempfile::tempdir().unwrap();
+  let app = workspace(dir.path());
+  let file = dir.path().join("Повтор.dxfcanvas");
+  save(&app, &file).unwrap();
+  let mut document: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+  let duplicate = app.items[0]
+    .path
+    .parent()
+    .unwrap()
+    .join(".")
+    .join("Пластина.dxf");
+  #[cfg(windows)]
+  let duplicate = duplicate.with_file_name("пластина.DXF");
+  document["workspace"]["files"][1]["path"] = serde_json::json!(duplicate);
+  fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
+  let mut current = focus_test_app();
+  let before = current.items[1].primitives.as_ptr();
+  let error = restore(&mut current, &file).unwrap_err();
+  assert!(error.contains("указан дважды"), "{error}");
+  assert_eq!(current.items[1].primitives.as_ptr(), before);
+}
+
+#[test]
+fn project_reimport_loaded_baseline_survives_ctrl_z_after_manual_or_session_restore() {
+  for kind in [Kind::Project, Kind::Session] {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Сцена.dxfcanvas");
+    let source = workspace(dir.path());
+    storage::write(
+      &path,
+      kind,
+      None,
+      Workspace::capture(&source).unwrap(),
+      &AtomicBool::new(false),
+      |_| {},
+    )
+    .unwrap();
+    let context = egui::Context::default();
+    let mut app = empty(path.clone());
+    if kind == Kind::Session {
+      app.startup_paths(vec![]);
+      click(&mut app, &context, "Восстановить");
+    } else {
+      app.startup_paths(vec![path]);
+    }
+    wait_job(&mut app, &context);
+    assert!(app.errors.is_empty());
+    let initial = captured(&source);
+    assert_eq!(captured(&app), initial);
+    ctrl_z(&mut app, &context);
+    assert_eq!(
+      app.measurements.completed.len(),
+      4,
+      "Отменён размер прошлого сеанса"
+    );
+    assert!(!app.can_undo());
+    assert!(app.measurements.notice.is_none());
+    assert_eq!(captured(&app), initial);
+    app.measurements.set_tool(Tool::Diameter);
+    let view = crate::geometry::ViewTransform::new(1.0, egui::Pos2::ZERO);
+    let edge = view.world_to_screen(app.items[0].world_point(Point::new(60.0, 50.0)));
+    app.measurement_click(view, edge);
+    assert!(app.measurements.has_draft() && app.can_undo());
+    ctrl_z(&mut app, &context);
+    assert!(!app.measurements.has_draft() && !app.can_undo());
+    assert_eq!(captured(&app), initial);
+    app.measurement_click(view, edge);
+    app.measurement_click(view, edge + egui::vec2(8.0, 15.0));
+    assert_eq!(app.measurements.completed.len(), 5);
+    assert!(app.can_undo());
+    ctrl_z(&mut app, &context);
+    assert_eq!(app.measurements.completed.len(), 4);
+    assert!(!app.can_undo());
+    ctrl_z(&mut app, &context);
+    assert_eq!(captured(&app), initial);
+    app.clear_dimensions();
+    assert!(app.measurements.completed.is_empty() && app.inactive_dimensions.is_empty());
+    ctrl_z(&mut app, &context);
+    assert!(!app.can_undo());
+    ctrl_z(&mut app, &context);
+    assert_eq!(captured(&app), initial);
+  }
+}

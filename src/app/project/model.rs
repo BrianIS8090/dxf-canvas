@@ -9,7 +9,7 @@ use crate::{
   },
   diagnostics::{CheckOptions, CheckProfile},
   geometry::{Bounds, DrawingItem, LengthUnit, Point, Rotation},
-  loading::is_supported_drawing,
+  loading::{absolute_path_key, is_supported_drawing},
   measurement::{Dimension, DimensionKind},
   region::RegionElevation,
   source_stamp::SourceStamp,
@@ -243,9 +243,7 @@ impl Workspace {
           path.display()
         ));
       }
-      let key = std::path::absolute(path).map_err(|error| error.to_string())?;
-      #[cfg(windows)]
-      let key = key.to_string_lossy().to_lowercase();
+      let key = absolute_path_key(path).map_err(|error| error.to_string())?;
       if !paths.insert(key) {
         return Err(format!("Чертёж указан дважды. {}", path.display()));
       }
