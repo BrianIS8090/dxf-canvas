@@ -57,6 +57,41 @@ fn region(app: &mut DxfCanvasApp, x: f64) {
 }
 
 #[test]
+fn inspector_undo_space_restores_distant_model_view_and_prevents_empty_session() {
+  let mut app = plate(
+    4,
+    concat!(
+      "0\nLWPOLYLINE\n8\nCUT\n90\n4\n70\n1\n",
+      "10\n1000000\n20\n0\n10\n1000100\n20\n0\n10\n1000100\n20\n100\n10\n1000000\n20\n100\n",
+      "0\nCIRCLE\n8\nPAPER\n67\n1\n410\nСборка\n10\n0\n20\n0\n40\n10\n",
+    ),
+  );
+  app.items.truncate(1);
+  app.measurements.clear();
+  app.measurements.set_tool(Tool::Select);
+  app.view_center = Point::new(1_000_047.125, 56.05);
+  app.zoom = 2.25;
+  app.recalculate_world_bounds();
+  let context = egui::Context::default();
+  configure_fonts_and_style(&context);
+  let previous = (app.view_center, app.zoom);
+  for label in ["Модель", "Лист · Сборка"] {
+    tests::click_in(&mut app, &context, LOW, label, true);
+  }
+  assert_eq!(app.items[0].appearance.spaces.active, 1);
+  assert_eq!(app.view_center, Point::default());
+  assert_ne!(app.zoom, previous.1);
+  press(&mut app, &context, egui::Key::Z, Modifiers::CTRL);
+  assert_eq!(app.items[0].appearance.spaces.active, 0);
+  assert_eq!((app.view_center, app.zoom), previous);
+  assert!(app.workspace.focus_bounds.is_none() && !app.needs_fit);
+  let visible = app.workspace.current_view.unwrap();
+  let bounds = app.items[0].world_bounds(app.items[0].canvas_bounds());
+  assert!(visible.min.x < bounds.min.x && visible.max.x > bounds.max.x);
+  assert!(visible.min.y < bounds.min.y && visible.max.y > bounds.max.y);
+}
+
+#[test]
 fn inspector_switches_space_and_restores_only_its_measurements() {
   let mut app = example();
   let context = egui::Context::default();

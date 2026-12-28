@@ -173,6 +173,8 @@ enum Action {
     index: usize,
     previous: usize,
     positions: Vec<usize>,
+    center: Point,
+    zoom: f32,
     selected: Option<usize>,
     layer_owner: Option<usize>,
   },
@@ -413,6 +415,8 @@ impl DxfCanvasApp {
       index,
       previous,
       positions,
+      center: self.view_center,
+      zoom: self.zoom,
       selected,
       layer_owner,
     });
@@ -761,6 +765,8 @@ impl DxfCanvasApp {
         index,
         previous,
         positions,
+        center,
+        zoom,
         selected,
         layer_owner,
       } => {
@@ -770,6 +776,9 @@ impl DxfCanvasApp {
             .push(format!("Не удалось вернуть вкладку чертежа. {error}"));
           return;
         }
+        self.view_center = center;
+        self.zoom = zoom;
+        self.needs_fit = false;
         self.selected_item = selected;
         self.workspace.layer_owner = layer_owner;
         self.visibility_changed();
