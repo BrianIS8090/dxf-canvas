@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 
+#[path = "diagnostics/area.rs"]
+pub(crate) mod area;
+
 use crate::geometry::{Bounds, DrawingItem, MeasureCurve, Point, Primitive};
 
 pub const JOIN_TOLERANCE: f64 = 0.01;
@@ -165,27 +168,154 @@ pub struct Finding {
   pub detail: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckProfile {
+  #[default]
+  Detail,
+  Plan,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CheckOptions {
+  pub profile: CheckProfile,
+  pub file: Option<usize>,
+  /// Мировые координаты на момент выбора, независимо от дальнейших изменений вида.
+  pub area: Option<Bounds>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+  Important,
+  Warning,
+  Note,
+}
+
+impl Severity {
+  pub fn label(self) -> &'static str {
+    match self {
+      Self::Important => "Важно",
+      Self::Warning => "Проверить",
+      Self::Note => "К сведению",
+    }
+  }
+}
+
+impl IssueKind {
+  pub fn severity(self, profile: CheckProfile) -> Severity {
+    match self {
+      Self::IncompleteGeometry | Self::UnknownUnits => Severity::Important,
+      Self::Duplicate | Self::PartialOverlap => Severity::Warning,
+      Self::ZLevel | Self::OpenContour | Self::Intersection | Self::ShortSegment => {
+        if profile == CheckProfile::Detail {
+          Severity::Warning
+        } else {
+          Severity::Note
+        }
+      }
+      Self::Oval | Self::UnjoinedContour => Severity::Note,
+    }
+  }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FindingGroup {
+  rows: Vec<usize>,
+  file_marker: bool,
+  markers: crate::spatial::SpatialIndex,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DiagnosticReport {
   pub findings: Vec<Finding>,
   pub elevation: crate::elevation::ElevationReport,
+  pub profile: CheckProfile,
+  pub skipped: bool,
+  pub limited: bool,
+  groups: [FindingGroup; IssueKind::ALL.len()],
 }
 
 impl DiagnosticReport {
+  pub fn skipped() -> Self {
+    Self {
+      skipped: true,
+      ..Default::default()
+    }
+  }
+
+  pub fn incomplete(&self) -> bool {
+    self.limited
+      || self.count(IssueKind::IncompleteGeometry) > 0
+      || self.elevation.incomplete
+      || self.elevation.unknown > 0
+  }
+
   pub fn count(&self, kind: IssueKind) -> usize {
-    self
-      .findings
-      .iter()
-      .filter(|finding| finding.kind == kind)
-      .count()
+    self.groups[kind as usize].rows.len()
+  }
+
+  pub fn filtered_count(&self, filter: Option<IssueKind>) -> usize {
+    filter.map_or(self.findings.len(), |kind| self.count(kind))
+  }
+
+  pub fn row(&self, filter: Option<IssueKind>, index: usize) -> Option<usize> {
+    match filter {
+      Some(kind) => self.groups[kind as usize].rows.get(index).copied(),
+      None => (index < self.findings.len()).then_some(index),
+    }
+  }
+
+  pub fn position(&self, filter: Option<IssueKind>, finding: usize) -> Option<usize> {
+    match filter {
+      Some(kind) => self.groups[kind as usize].rows.binary_search(&finding).ok(),
+      None => (finding < self.findings.len()).then_some(finding),
+    }
+  }
+
+  pub fn file_marker(&self, kind: IssueKind) -> bool {
+    self.groups[kind as usize].file_marker
+  }
+
+  pub fn markers(&self, kind: IssueKind) -> &crate::spatial::SpatialIndex {
+    &self.groups[kind as usize].markers
   }
 
   pub(crate) fn add(&mut self, kind: IssueKind, marker: Marker, detail: String) {
+    self.groups[kind as usize].rows.push(self.findings.len());
     self.findings.push(Finding {
       kind,
       marker,
       detail,
     });
+  }
+
+  /// Сохраняем исходную нумерацию для переходов. Пространственный индекс
+  /// строим один раз в координатах чертежа до передачи результата в интерфейс.
+  pub(crate) fn prepare(&mut self, item: &DrawingItem, area: Option<Bounds>) {
+    if let Some(area) = area {
+      let area = area::CheckArea::new(item, area);
+      self
+        .findings
+        .retain(|finding| area.contains_marker(item, &finding.marker));
+      for group in &mut self.groups {
+        group.rows.clear();
+      }
+      for (row, finding) in self.findings.iter().enumerate() {
+        self.groups[finding.kind as usize].rows.push(row);
+      }
+    }
+    for group in &mut self.groups {
+      let mut file_marker = false;
+      let visible = group.rows.iter().filter_map(|&row| {
+        let marker = &self.findings[row].marker;
+        if matches!(marker, Marker::File) {
+          file_marker = true;
+          return None;
+        }
+        marker.bounds(item).map(|bounds| (row, bounds))
+      });
+      group.markers = crate::spatial::SpatialIndex::new(group.rows.len(), visible);
+      group.file_marker = file_marker;
+    }
   }
 }
 
@@ -196,6 +326,7 @@ pub struct DiagnosticsState {
   pub selected: Option<DiagnosticSelection>,
   focus_request: Option<DiagnosticSelection>,
   pub filter: Option<IssueKind>,
+  pub options: CheckOptions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +336,7 @@ pub struct DiagnosticSelection {
 }
 
 impl DiagnosticsState {
+  #[cfg(test)]
   pub fn visible_selections(&self) -> Vec<DiagnosticSelection> {
     if !self.enabled {
       return Vec::new();
@@ -214,12 +346,10 @@ impl DiagnosticsState {
       .iter()
       .enumerate()
       .flat_map(|(item, report)| {
-        report
-          .findings
-          .iter()
-          .enumerate()
-          .filter(|(_, f)| self.filter.is_none_or(|kind| f.kind == kind))
-          .map(move |(finding, _)| DiagnosticSelection { item, finding })
+        (0..report.filtered_count(self.filter)).map(move |row| DiagnosticSelection {
+          item,
+          finding: report.row(self.filter, row).unwrap(),
+        })
       })
       .collect()
   }
@@ -230,48 +360,52 @@ impl DiagnosticsState {
       self
         .reports
         .get(s.item)
-        .and_then(|r| r.findings.get(s.finding))
-        .is_none_or(|f| filter.is_some_and(|kind| kind != f.kind))
+        .and_then(|report| report.position(filter, s.finding))
+        .is_none()
     }) {
       self.clear_selection();
     }
   }
 
   pub fn navigation_position(&self) -> (usize, usize) {
-    let mut count = 0;
-    let mut position = 0;
     if !self.enabled {
       return (0, 0);
     }
+    let mut count = 0;
+    let mut position = 0;
     for (item, report) in self.reports.iter().enumerate() {
-      for (finding, f) in report.findings.iter().enumerate() {
-        if self.filter.is_none_or(|k| k == f.kind) {
-          count += 1;
-          if self.selected == Some(DiagnosticSelection { item, finding }) {
-            position = count;
-          }
-        }
+      if let Some(selected) = self.selected
+        && selected.item == item
+        && let Some(row) = report.position(self.filter, selected.finding)
+      {
+        position = count + row + 1;
       }
+      count += report.filtered_count(self.filter);
     }
     (position, count)
   }
 
   pub fn navigate(&mut self, next: bool) -> bool {
-    let visible = self.visible_selections();
-    if visible.is_empty() {
+    let (position, count) = self.navigation_position();
+    if count == 0 {
       return false;
     }
-    let current = self
-      .selected
-      .and_then(|s| visible.iter().position(|v| *v == s));
-    let index = match (current, next) {
-      (Some(i), true) => (i + 1) % visible.len(),
-      (Some(i), false) => (i + visible.len() - 1) % visible.len(),
-      (None, true) => 0,
-      (None, false) => visible.len() - 1,
+    let mut row = if next {
+      position % count
+    } else if position <= 1 {
+      count - 1
+    } else {
+      position - 2
     };
-    self.select(visible[index].item, visible[index].finding)
+    for (item, report) in self.reports.iter().enumerate() {
+      if let Some(finding) = report.row(self.filter, row) {
+        return self.select(item, finding);
+      }
+      row -= report.filtered_count(self.filter);
+    }
+    false
   }
+
   #[cfg(test)]
   pub fn toggle(&mut self, items: &[DrawingItem]) {
     self.enabled = !self.enabled;
@@ -288,11 +422,16 @@ impl DiagnosticsState {
     };
   }
 
-  pub fn clear(&mut self) {
-    self.enabled = false;
+  pub fn invalidate(&mut self) {
     self.reports.clear();
     self.clear_selection();
+  }
+
+  pub fn clear(&mut self) {
+    self.enabled = false;
+    self.invalidate();
     self.filter = None;
+    self.options = CheckOptions::default();
   }
 
   pub fn select(&mut self, item: usize, finding: usize) -> bool {
@@ -328,7 +467,14 @@ struct CurveRef<'a> {
 }
 
 pub fn analyze(item: &DrawingItem) -> DiagnosticReport {
-  let mut report = DiagnosticReport::default();
+  analyze_scoped(item, CheckOptions::default())
+}
+
+pub(crate) fn analyze_scoped(item: &DrawingItem, options: CheckOptions) -> DiagnosticReport {
+  let mut report = DiagnosticReport {
+    profile: options.profile,
+    ..Default::default()
+  };
   crate::elevation::analyze(item, &mut report);
   let factor = item.units.factor();
   let join_tolerance = JOIN_TOLERANCE / factor;
@@ -471,12 +617,27 @@ pub fn analyze(item: &DrawingItem) -> DiagnosticReport {
   for group in &groups {
     counts[*group] += 1;
   }
+  let intersections = intersections(item, duplicate_tolerance);
   for (index, point) in ends
     .iter()
     .enumerate()
     .filter(|(index, _)| counts[*index] == 1)
   {
     debug_assert_eq!(groups[index], index);
+    // Конец прорези на середине ребра уже отмечен в точке контакта.
+    let primitive = curves[endpoint_curves[index / 2]].primitive;
+    if !intersections.limited
+      && intersections
+        .attached
+        .get(&primitive)
+        .is_some_and(|points| {
+          points
+            .iter()
+            .any(|p| dist(*p, *point) <= duplicate_tolerance)
+        })
+    {
+      continue;
+    }
     report.add(
       IssueKind::OpenContour,
       Marker::Point(*point),
@@ -489,7 +650,15 @@ pub fn analyze(item: &DrawingItem) -> DiagnosticReport {
       ),
     );
   }
-  for primitives in separate_contours(&groups, &counts, &endpoint_curves, &curves) {
+  let (contours, touches) = separate_contours(
+    &groups,
+    &counts,
+    &endpoint_curves,
+    &curves,
+    &ends,
+    duplicate_tolerance,
+  );
+  for primitives in contours {
     let detail = format!(
       "Замкнутая цепочка из {} отдельных объектов DXF. Концы совпадают в пределах 0,01 {}, но объекты не объединены. Это не разрыв геометрии.",
       primitives.len(),
@@ -501,15 +670,39 @@ pub fn analyze(item: &DrawingItem) -> DiagnosticReport {
       detail,
     );
   }
-  add_intersections(item, &mut report);
+  for point in touches {
+    report.add(IssueKind::Intersection, Marker::Point(point), format!(
+      "Касание замкнутых контуров в общей вершине X {:.3}, Y {:.3} {}. Проверьте разделение контуров.",
+      point.x * factor, point.y * factor, item.units.label()
+    ));
+  }
+  for finding in intersections.findings {
+    report.add(finding.kind, finding.marker, finding.detail);
+  }
+  if intersections.limited {
+    report.limited = true;
+    report.add(IssueKind::IncompleteGeometry, Marker::File,
+      "Проверка пересечений ограничена: слишком много участков или их сочетаний. Сузьте область или набор видимых слоёв.".into());
+  }
+  report.prepare(item, options.area);
   report
 }
 
-fn add_intersections(item: &DrawingItem, report: &mut DiagnosticReport) {
+#[derive(Default)]
+struct Intersections {
+  findings: Vec<Finding>,
+  attached: HashMap<usize, Vec<Point>>,
+  limited: bool,
+}
+
+fn intersections(item: &DrawingItem, tolerance: f64) -> Intersections {
   use crate::planar::{ContactKind, contacts, drawing_edges};
   let edges = drawing_edges(item);
-  let tolerance = 0.001 / item.units.factor();
   let contacts = contacts(&edges.values, tolerance);
+  let mut result = Intersections {
+    limited: edges.limited || contacts.limited,
+    ..Default::default()
+  };
   let mut seen = std::collections::HashSet::new();
   for contact in contacts.values {
     let a = edges.values[contact.a];
@@ -520,7 +713,17 @@ fn add_intersections(item: &DrawingItem, report: &mut DiagnosticReport) {
       ""
     };
     let (kind, marker, anchor) = match contact.kind {
-      ContactKind::Crossing(p) => (IssueKind::Intersection, Marker::Point(p), p),
+      ContactKind::Crossing(p) => {
+        if a.primitive != b.primitive {
+          for edge in [a, b] {
+            let (start, end) = edge.shape.ends();
+            if dist(start, p) <= tolerance || dist(end, p) <= tolerance {
+              result.attached.entry(edge.primitive).or_default().push(p);
+            }
+          }
+        }
+        (IssueKind::Intersection, Marker::Point(p), p)
+      }
       ContactKind::Overlap { shape, duplicate } => {
         // Полные дубли исходных линий/дуг уже найдены основной проверкой.
         if duplicate && a.primitive != b.primitive && !a.approximate && !b.approximate {
@@ -542,10 +745,10 @@ fn add_intersections(item: &DrawingItem, report: &mut DiagnosticReport) {
     if !seen.insert(key) {
       continue;
     }
-    report.add(
+    result.findings.push(Finding {
       kind,
       marker,
-      format!(
+      detail: format!(
         "{approximation}Элементы {} и {}: {}. Проверьте назначение этих линий.",
         a.primitive + 1,
         b.primitive + 1,
@@ -555,12 +758,9 @@ fn add_intersections(item: &DrawingItem, report: &mut DiagnosticReport) {
           "частично совпадающая геометрия"
         }
       ),
-    );
+    });
   }
-  if edges.limited || contacts.limited {
-    report.add(IssueKind::IncompleteGeometry, Marker::File,
-      "Проверка пересечений ограничена: слишком много участков или их сочетаний. Сузьте набор видимых слоёв; отсутствие замечаний не гарантирует чистоту контура.".into());
-  }
+  result
 }
 
 fn finite(point: Point) -> bool {
@@ -723,12 +923,18 @@ fn separate_contours(
   counts: &[usize],
   endpoint_curves: &[usize],
   curves: &[CurveRef<'_>],
-) -> Vec<Vec<usize>> {
+  points: &[Point],
+  tolerance: f64,
+) -> (Vec<Vec<usize>>, Vec<Point>) {
   let mut parents: Vec<_> = (0..endpoint_curves.len()).collect();
   let mut first_edge = HashMap::new();
   for (edge, ends) in groups.as_chunks::<2>().0.iter().enumerate() {
     for node in ends {
-      if let Some(other) = first_edge.insert(*node, edge) {
+      // Продолжаем путь только через обычный стык двух концов.
+      // В разветвлении сохраняем независимые пути до общей вершины.
+      if counts[*node] == 2
+        && let Some(other) = first_edge.insert(*node, edge)
+      {
         let a = root(&mut parents, edge);
         let b = root(&mut parents, other);
         parents[a] = b;
@@ -741,13 +947,33 @@ fn separate_contours(
     components[component].push(edge);
   }
   let mut result = Vec::new();
+  let mut loops: HashMap<usize, Vec<Point>> = HashMap::new();
+  let mut marked = std::collections::HashSet::new();
+  let mut touches = Vec::new();
   for edges in components.into_iter().filter(|edges| !edges.is_empty()) {
-    // Только замкнутые цепочки без свободных концов и разветвлений.
-    if !edges.iter().all(|edge| {
-      groups[edge * 2..edge * 2 + 2]
-        .iter()
-        .all(|node| counts[*node] == 2)
-    }) {
+    let mut terminals = edges
+      .iter()
+      .flat_map(|edge| edge * 2..edge * 2 + 2)
+      .filter(|&index| counts[groups[index]] != 2);
+    if let Some(start) = terminals.next() {
+      let node = groups[start];
+      if counts[node] >= 4
+        && let Some(end) = terminals.next()
+        && groups[end] == node
+        && edges.len() > 1
+        && dist(points[start], points[end]) <= tolerance
+      {
+        let at_node = loops.entry(node).or_default();
+        if !marked.contains(&node)
+          && at_node
+            .iter()
+            .any(|&other| dist(other, points[start]) <= tolerance)
+        {
+          touches.push(points[start]);
+          marked.insert(node);
+        }
+        at_node.push(points[start]);
+      }
       continue;
     }
     let mut primitives: Vec<_> = edges
@@ -761,7 +987,7 @@ fn separate_contours(
     }
   }
   result.sort_unstable();
-  result
+  (result, touches)
 }
 
 fn distorted_round_contour(points: &[Point], factor: f64) -> bool {

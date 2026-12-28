@@ -1,12 +1,17 @@
 use eframe::egui::{self, Color32, Painter, Rect, RichText, Stroke, StrokeKind, Vec2};
 
 use crate::{
-  diagnostics::{DiagnosticReport, DiagnosticsState, Finding, IssueKind, Marker},
-  geometry::{DrawingItem, MeasureCurve, Point, Primitive, ViewTransform},
+  diagnostics::{
+    CheckOptions, CheckProfile, DiagnosticReport, DiagnosticsState, Finding, IssueKind, Marker,
+    Severity,
+  },
+  geometry::{Bounds, DrawingItem, MeasureCurve, Point, Primitive, ViewTransform},
   theme::Palette,
 };
 
+const PAGE_SIZE: usize = 20;
 const MAX_OVERLAY_MARKERS: usize = 1500;
+const MAX_CANDIDATES: usize = MAX_OVERLAY_MARKERS * 8;
 const MAX_OVERLAY_COST: usize = 100_000;
 
 fn color(context: &egui::Context, kind: IssueKind) -> Color32 {
@@ -22,6 +27,76 @@ fn color(context: &egui::Context, kind: IssueKind) -> Color32 {
     IssueKind::PartialOverlap => Color32::from_rgb(174, 42, 170),
     IssueKind::ZLevel => Color32::from_rgb(20, 109, 210),
   })
+}
+
+pub fn show_check_options(
+  ui: &mut egui::Ui,
+  options: &mut CheckOptions,
+  items: &[DrawingItem],
+  current_view: Option<Bounds>,
+) -> bool {
+  let before = *options;
+  ui.horizontal_wrapped(|ui| {
+    ui.label("Профиль");
+    ui.selectable_value(&mut options.profile, CheckProfile::Detail, "Деталь");
+    ui.selectable_value(&mut options.profile, CheckProfile::Plan, "План");
+  });
+  if options.profile == CheckProfile::Plan {
+    ui.small("На плане открытые линии, пересечения, короткие участки и уровни Z имеют пониженный приоритет. Фильтр категорий доступен ниже.");
+  }
+  let file_name = |index: usize| format!("{}. {}", index + 1, items[index].name);
+  let width = ui.available_width();
+  let selected = match options.file {
+    None => "Все видимые файлы".to_owned(),
+    Some(index) if index < items.len() => file_name(index),
+    Some(_) => "Файл недоступен".to_owned(),
+  };
+  egui::ComboBox::from_id_salt("check_file")
+    .selected_text(selected)
+    .width(width)
+    .truncate()
+    .show_ui(ui, |ui| {
+      ui.set_max_width(width);
+      ui.selectable_value(&mut options.file, None, "Все видимые файлы");
+      for index in 0..items.len() {
+        let text = file_name(index);
+        if ui
+          .add(egui::Button::selectable(options.file == Some(index), &text).truncate())
+          .on_hover_text(text)
+          .clicked()
+        {
+          options.file = Some(index);
+        }
+      }
+    });
+  let view = current_view.filter(|b| b.is_valid() && b.width() > 0. && b.height() > 0.);
+  ui.horizontal_wrapped(|ui| {
+    if ui
+      .selectable_label(options.area.is_none(), "Целиком")
+      .clicked()
+    {
+      options.area = None;
+    }
+    let label = if options.area.is_some() {
+      "Обновить область"
+    } else {
+      "Область на экране"
+    };
+    if ui
+      .add_enabled(view.is_some(), egui::Button::new(label))
+      .on_hover_text(
+        "Закрепить видимый участок холста для проверки. Кривые на границе останутся целыми.",
+      )
+      .clicked()
+    {
+      options.area = view;
+    }
+  });
+  if options.area.is_some() {
+    ui.small("Область закреплена. Приближение и перемещение вида её не меняют.");
+  }
+  ui.small("В проверке участвуют только видимые слои.");
+  *options != before
 }
 
 pub fn show_legend(ui: &mut egui::Ui, state: &mut DiagnosticsState) {
@@ -55,9 +130,35 @@ pub fn show_legend(ui: &mut egui::Ui, state: &mut DiagnosticsState) {
     }
     ui.label(format!("{position} / {count}"));
   });
-  let reports = &state.reports;
-  let total: usize = reports.iter().map(|report| report.findings.len()).sum();
-  if total == 0 {
+  let total: usize = state
+    .reports
+    .iter()
+    .map(|report| report.findings.len())
+    .sum();
+  let incomplete = state.reports.iter().any(DiagnosticReport::incomplete);
+  if incomplete {
+    let warning = if state.reports.iter().any(|report| report.limited) {
+      "Проверка неполная. Достигнут лимит проверки пересечений. Сузьте область или скройте часть слоёв."
+    } else {
+      "Проверка неполная. Часть геометрии или высот недоступна."
+    };
+    ui.colored_label(Palette::get(ui.ctx()).warning, warning);
+    if state
+      .reports
+      .iter()
+      .any(|report| report.count(IssueKind::IncompleteGeometry) > 0)
+      && ui.button("Показать причины неполноты").clicked()
+    {
+      state.set_filter(Some(IssueKind::IncompleteGeometry));
+      state.clear_selection();
+      state.navigate(true);
+    }
+  }
+  if !state.reports.iter().any(|report| !report.skipped) {
+    ui.label("Нет файлов для проверки в выбранной области.");
+    return;
+  }
+  if total == 0 && !incomplete {
     ui.colored_label(
       Palette::get(ui.ctx()).success,
       "По этим проверкам замечаний нет",
@@ -65,18 +166,39 @@ pub fn show_legend(ui: &mut egui::Ui, state: &mut DiagnosticsState) {
   } else {
     ui.label(format!("Мест для проверки: {total}"));
   }
-  ui.label(RichText::new("Легенда подсветки").strong());
-  for kind in IssueKind::ALL {
-    let count: usize = reports.iter().map(|report| report.count(kind)).sum();
-    if count == 0 {
-      continue;
+  ui.label(RichText::new("Группы замечаний").strong());
+  for severity in [Severity::Important, Severity::Warning, Severity::Note] {
+    let mut heading = false;
+    for kind in IssueKind::ALL {
+      if kind.severity(state.options.profile) != severity {
+        continue;
+      }
+      let count: usize = state.reports.iter().map(|report| report.count(kind)).sum();
+      if count == 0 {
+        continue;
+      }
+      if !heading {
+        ui.label(RichText::new(severity.label()).small().strong());
+        heading = true;
+      }
+      ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 2.0, color(ui.ctx(), kind));
+        if ui
+          .add(
+            egui::Button::selectable(
+              state.filter == Some(kind),
+              format!("{}: {count}", kind.label()),
+            )
+            .wrap(),
+          )
+          .on_hover_text(kind.explanation())
+          .clicked()
+        {
+          state.set_filter((state.filter != Some(kind)).then_some(kind));
+        }
+      });
     }
-    ui.horizontal(|ui| {
-      let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-      ui.painter().rect_filled(rect, 2.0, color(ui.ctx(), kind));
-      ui.label(format!("{}: {count}", kind.label()))
-        .on_hover_text(kind.explanation());
-    });
   }
   ui.collapsing("Что и как проверяется", |ui| {
     for kind in IssueKind::ALL {
@@ -98,14 +220,28 @@ pub fn show_file_report(
   selected: Option<usize>,
   filter: Option<IssueKind>,
 ) -> Option<usize> {
+  if report.skipped {
+    ui.small("Файл вне выбранного набора или области проверки.");
+    return None;
+  }
   let elevation = &report.elevation;
   ui.label(RichText::new(elevation.summary()).small());
+  if report.incomplete() {
+    ui.colored_label(
+      Palette::get(ui.ctx()).warning,
+      if report.limited {
+        "Проверка неполная. Достигнут лимит пересечений."
+      } else {
+        "Проверка неполная. Некоторые объекты или их высоты недоступны."
+      },
+    );
+  }
   if !elevation.levels.is_empty() {
     egui::CollapsingHeader::new("Уровни Z")
       .id_salt(("z_levels", index))
       .show(ui, |ui| {
         ui.label(format!(
-          "Допуск: 0,01 {}. Проверены видимые объекты этого файла.",
+          "Допуск: 0,01 {}. Проверены видимые объекты в выбранной области.",
           elevation.unit
         ));
         let height = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
@@ -132,6 +268,9 @@ pub fn show_file_report(
       });
   }
   if report.findings.is_empty() {
+    if report.incomplete() {
+      return None;
+    }
     ui.label(
       RichText::new("По проверке замечаний нет")
         .small()
@@ -140,60 +279,75 @@ pub fn show_file_report(
     return None;
   }
   let mut clicked = None;
-  let filtered: Vec<_> = report
-    .findings
-    .iter()
-    .enumerate()
-    .filter(|(_, f)| filter.is_none_or(|k| k == f.kind))
-    .collect();
-  let selection_id = ui.make_persistent_id(("diagnostics_last_selection", index));
-  let previous = ui
-    .data(|d| d.get_temp::<Option<usize>>(selection_id))
-    .flatten();
-  ui.data_mut(|d| d.insert_temp(selection_id, selected));
-  egui::CollapsingHeader::new(format!(
-    "Замечания: {} / {}",
-    filtered.len(),
-    report.findings.len()
-  ))
-  .id_salt(("dxf_check", index))
-  .open((selected.is_some() && previous != selected).then_some(true))
-  .default_open(true)
-  .show(ui, |ui| {
-    if filtered.is_empty() {
-      ui.label("Нет замечаний выбранной категории");
-      return;
-    }
-    ui.label(RichText::new("Нажмите на замечание — показать на холсте").small());
-    let limit_id =
-      ui.make_persistent_id(("diagnostics_visible_count", index, filter.map(|k| k as u8)));
-    let shown = ui
-      .data_mut(|data| *data.get_temp_mut_or(limit_id, 50_usize))
-      .min(filtered.len());
-    for &(finding_index, finding) in filtered.iter().take(shown) {
-      if finding_button(ui, finding, finding_index, selected == Some(finding_index)).clicked() {
-        clicked = Some(finding_index);
+  let count = report.filtered_count(filter);
+  let id = ui.make_persistent_id(("diagnostics_page", index, filter.map(|k| k as u8)));
+  let (previous, mut page) = ui
+    .data(|d| d.get_temp::<(Option<usize>, usize)>(id))
+    .unwrap_or_default();
+  let selection_changed = selected.is_some() && previous != selected;
+  let last = count.saturating_sub(1) / PAGE_SIZE;
+  if selection_changed && let Some(row) = selected.and_then(|s| report.position(filter, s)) {
+    page = row / PAGE_SIZE;
+  }
+  page = page.min(last);
+  egui::CollapsingHeader::new(format!("Замечания: {count} / {}", report.findings.len()))
+    .id_salt(("dxf_check", index))
+    .open(selection_changed.then_some(true))
+    .default_open(true)
+    .show(ui, |ui| {
+      if count == 0 {
+        ui.label("Нет замечаний выбранной категории");
+        return;
       }
-    }
-    if let Some(selected) = selected
-      && let Some((_, finding)) = filtered.iter().skip(shown).find(|(i, _)| *i == selected)
-    {
-      ui.label("Текущее замечание:");
-      if finding_button(ui, finding, selected, true).clicked() {
-        clicked = Some(selected);
+      if last > 0 {
+        ui.horizontal_wrapped(|ui| {
+          if ui
+            .add_enabled(page > 0, egui::Button::new("«"))
+            .on_hover_text("Первая страница")
+            .clicked()
+          {
+            page = 0;
+          }
+          if ui
+            .add_enabled(page > 0, egui::Button::new("‹"))
+            .on_hover_text("Предыдущая страница")
+            .clicked()
+          {
+            page -= 1;
+          }
+          ui.label(format!("{} / {}", page + 1, last + 1));
+          if ui
+            .add_enabled(page < last, egui::Button::new("›"))
+            .on_hover_text("Следующая страница")
+            .clicked()
+          {
+            page += 1;
+          }
+          if ui
+            .add_enabled(page < last, egui::Button::new("»"))
+            .on_hover_text("Последняя страница")
+            .clicked()
+          {
+            page = last;
+          }
+        });
       }
-    }
-    if shown < filtered.len()
-      && ui
-        .button(format!(
-          "Показать ещё {} замечаний",
-          (filtered.len() - shown).min(50)
-        ))
-        .clicked()
-    {
-      ui.data_mut(|data| data.insert_temp(limit_id, shown.saturating_add(50)));
-    }
-  });
+      ui.small("Нажмите на замечание, чтобы увидеть его на холсте.");
+      for row in page * PAGE_SIZE..((page + 1) * PAGE_SIZE).min(count) {
+        let Some(index) = report.row(filter, row) else {
+          continue;
+        };
+        let finding = &report.findings[index];
+        let response = finding_button(ui, finding, index, selected == Some(index), report.profile);
+        if selection_changed && selected == Some(index) {
+          response.scroll_to_me(Some(egui::Align::Center));
+        }
+        if response.clicked() {
+          clicked = Some(index);
+        }
+      }
+    });
+  ui.data_mut(|d| d.insert_temp(id, (selected, page)));
   clicked
 }
 
@@ -202,12 +356,14 @@ fn finding_button(
   finding: &Finding,
   index: usize,
   selected: bool,
+  profile: CheckProfile,
 ) -> egui::Response {
   ui.add(
     egui::Button::new(
       RichText::new(format!(
-        "{}. {} — {}",
+        "{}. {} · {} — {}",
         index + 1,
+        finding.kind.severity(profile).label(),
         finding.kind.label(),
         finding.detail
       ))
@@ -229,90 +385,97 @@ pub fn paint_report(
   transform: ViewTransform,
   filter: Option<IssueKind>,
 ) {
+  if report.skipped || report.findings.is_empty() {
+    return;
+  }
   let screen = |point| transform.world_to_screen(item.world_point(point));
   let clip = painter.clip_rect().expand(16.0);
+  let local = |p| item.local_point(transform.screen_to_world(p));
+  let Some(visible) = Bounds::from_points([
+    local(clip.left_top()),
+    local(clip.right_top()),
+    local(clip.right_bottom()),
+    local(clip.left_bottom()),
+  ]) else {
+    return;
+  };
+  let span = crate::planar::distance(
+    local(clip.center()),
+    local(clip.center() + egui::vec2(8.0, 0.0)),
+  );
+  let mut kinds = Vec::with_capacity(IssueKind::ALL.len());
+  let mut frame_index = 0;
+  for kind in IssueKind::ALL {
+    if filter.is_some_and(|other| other != kind) || report.count(kind) == 0 {
+      continue;
+    }
+    if report.file_marker(kind) {
+      let rect = transformed_marker_rect(item, transform, item.bounds)
+        .expand(4.0 + frame_index as f32 * 4.0);
+      if rect.is_finite() && rect.intersects(clip) {
+        painter.rect_stroke(
+          rect,
+          4.0,
+          Stroke::new(1.6, color(painter.ctx(), kind)),
+          StrokeKind::Outside,
+        );
+      }
+      frame_index += 1;
+    } else {
+      kinds.push(kind);
+    }
+  }
+
+  // Сначала цепочки, затем локальные маркеры. Резерв по группам не даёт
+  // многочисленным коротким участкам вытеснить пересечения и совпадения.
+  kinds.sort_by_key(|kind| !matches!(kind, IssueKind::UnjoinedContour | IssueKind::ZLevel));
   let mut occupied = std::collections::HashSet::new();
   let mut painted = 0;
   let mut cost = 0;
-  // Общие предупреждения рисуем за локальными маркерами, чтобы разрывы оставались видны.
-  for (frame_index, kind) in IssueKind::ALL
-    .into_iter()
-    .filter(|kind| {
-      filter.is_none_or(|k| k == *kind)
-        && report
-          .findings
-          .iter()
-          .any(|finding| finding.kind == *kind && matches!(finding.marker, Marker::File))
-    })
-    .enumerate()
-  {
-    let bounds = item.bounds;
-    let rect =
-      transformed_marker_rect(item, transform, bounds).expand(4.0 + frame_index as f32 * 4.0);
-    painter.rect_stroke(
-      rect,
-      4.0,
-      Stroke::new(1.6, color(painter.ctx(), kind)),
-      StrokeKind::Outside,
-    );
-  }
-  // Цепочки рисуем первыми, чтобы совпадения и короткие участки оставались поверх них.
-  for finding in report
-    .findings
-    .iter()
-    .filter(|finding| matches!(finding.marker, Marker::Contour(_)))
-    .chain(
-      report
-        .findings
-        .iter()
-        .filter(|finding| !matches!(finding.marker, Marker::Contour(_))),
-    )
-  {
-    if filter.is_some_and(|k| k != finding.kind) {
-      continue;
-    }
-    if matches!(finding.marker, Marker::File) {
-      continue;
-    }
-    let Some(bounds) = finding.marker.bounds(item) else {
-      continue;
-    };
-    let rect = transformed_marker_rect(item, transform, bounds);
-    if !rect.is_finite() || !rect.intersects(clip) {
-      continue;
-    }
-    if rect.width().max(rect.height()) <= 16.0 {
-      let p = rect.center();
-      let cell = (
-        finding.kind as u8,
-        (p.x / 12.0).floor() as i32,
-        (p.y / 12.0).floor() as i32,
-      );
-      if !occupied.insert(cell) {
-        continue;
-      }
-    }
-    if painted >= MAX_OVERLAY_MARKERS || cost >= MAX_OVERLAY_COST {
-      break;
-    }
-    painted += 1;
-    let stroke = Stroke::new(2.6, color(painter.ctx(), finding.kind));
-    let marker_cost = marker_cost(item, &finding.marker);
-    if marker_cost > MAX_OVERLAY_COST - cost {
-      // Ограничивается только подсветка; полный отчёт и исходная геометрия сохраняются.
-      painter.rect_stroke(rect.expand(3.0), 0.0, stroke, StrokeKind::Outside);
-      cost += 64;
-      continue;
-    }
-    cost += marker_cost;
-    paint_marker(
-      painter,
-      item,
-      &finding.marker,
-      &screen,
-      stroke,
-      finding.kind == IssueKind::ShortSegment,
-    );
+  let mut candidates = 0;
+  for (index, &kind) in kinds.iter().enumerate() {
+    occupied.clear();
+    let stroke = Stroke::new(2.6, color(painter.ctx(), kind));
+    let remaining = kinds.len() - index;
+    let paint_limit = painted + (MAX_OVERLAY_MARKERS - painted) / remaining;
+    let cost_limit = cost + (MAX_OVERLAY_COST - cost) / remaining;
+    let visit_limit = candidates + (MAX_CANDIDATES - candidates) / remaining;
+    report
+      .markers(kind)
+      .visit_markers(visible, span, |row, bounds| {
+        if painted >= paint_limit || cost >= cost_limit || candidates >= visit_limit {
+          return false;
+        }
+        candidates += 1;
+        let rect = transformed_marker_rect(item, transform, bounds);
+        if !rect.is_finite() || !rect.intersects(clip) {
+          return true;
+        }
+        if rect.width().max(rect.height()) <= 16.0 {
+          let p = rect.center();
+          if !occupied.insert(((p.x / 12.0).floor() as i32, (p.y / 12.0).floor() as i32)) {
+            return true;
+          }
+        }
+        painted += 1;
+        let marker = &report.findings[row].marker;
+        let weight = marker_cost(item, marker);
+        if weight > cost_limit - cost {
+          painter.rect_stroke(rect.expand(3.0), 0.0, stroke, StrokeKind::Outside);
+          cost = (cost + 64).min(MAX_OVERLAY_COST);
+        } else {
+          cost += weight;
+          paint_marker(
+            painter,
+            item,
+            marker,
+            &screen,
+            stroke,
+            kind == IssueKind::ShortSegment,
+          );
+        }
+        true
+      });
   }
 }
 
@@ -522,6 +685,101 @@ mod tests {
   use super::*;
 
   #[test]
+  fn changing_the_view_does_not_move_a_pinned_area_or_reset_the_plan_profile() {
+    let context = egui::Context::default();
+    let item = crate::diagnostics_tests::problem_areas();
+    let area = crate::spatial::neighborhood(item.bounds.center(), 50.);
+    let mut options = CheckOptions {
+      profile: CheckProfile::Plan,
+      area: Some(area),
+      file: Some(0),
+    };
+    for view in [area, crate::spatial::neighborhood(Point::new(5., 20.), 0.1)] {
+      let mut output = context.run_ui(Default::default(), |ui| {
+        ui.set_width(280.);
+        assert!(!show_check_options(
+          ui,
+          &mut options,
+          std::slice::from_ref(&item),
+          Some(view)
+        ));
+      });
+      output.textures_delta.clear();
+      assert_eq!(options.area, Some(area));
+      assert_eq!(options.profile, CheckProfile::Plan);
+      assert_eq!(options.file, Some(0));
+    }
+  }
+
+  #[test]
+  fn selected_row_opens_its_page_and_the_limit_survives_other_filters() {
+    let context = egui::Context::default();
+    let mut report = DiagnosticReport::default();
+    for row in 0..(PAGE_SIZE * 5 + 3) {
+      report.add(
+        IssueKind::OpenContour,
+        Marker::Point(Point::default()),
+        format!("Запись {row}"),
+      );
+    }
+    report.add(
+      IssueKind::IncompleteGeometry,
+      Marker::File,
+      "Достигнут лимит".into(),
+    );
+    report.limited = true;
+    let mut state = DiagnosticsState::default();
+    state.enabled = true;
+    state.reports.push(report);
+    state.set_filter(Some(IssueKind::OpenContour));
+    for (row, expected_rows) in [(0, PAGE_SIZE), (PAGE_SIZE * 5 + 2, 3)] {
+      assert!(state.select(0, row));
+      let mut output = context.run_ui(
+        egui::RawInput {
+          screen_rect: Some(Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(1000., 4000.),
+          )),
+          ..Default::default()
+        },
+        |ui| {
+          show_legend(ui, &mut state);
+          show_file_report(ui, &state.reports[0], 0, Some(row), state.filter);
+        },
+      );
+      output.textures_delta.clear();
+      let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| {
+          if let egui::Shape::Text(text) = &shape.shape {
+            Some(text.galley.job.text.as_str())
+          } else {
+            None
+          }
+        })
+        .collect();
+      assert_eq!(
+        labels
+          .iter()
+          .filter(|text| text.contains("Запись "))
+          .count(),
+        expected_rows
+      );
+      assert!(
+        labels
+          .iter()
+          .any(|text| text.ends_with(&format!("Запись {row}")))
+      );
+      assert!(
+        labels
+          .iter()
+          .any(|text| text.contains("Достигнут лимит проверки пересечений"))
+      );
+    }
+  }
+
+  #[test]
   fn a_multiline_finding_row_is_clickable() {
     let context = egui::Context::default();
     let finding = Finding {
@@ -532,7 +790,7 @@ mod tests {
     let mut rect = Rect::NOTHING;
     let mut output = context.run_ui(Default::default(), |ui| {
       ui.set_width(240.0);
-      rect = finding_button(ui, &finding, 0, false).rect;
+      rect = finding_button(ui, &finding, 0, false, CheckProfile::Detail).rect;
     });
     output.textures_delta.clear();
     assert!(rect.height() > 30.0);
@@ -553,7 +811,7 @@ mod tests {
         },
         |ui| {
           ui.set_width(240.0);
-          clicked |= finding_button(ui, &finding, 0, false).clicked();
+          clicked |= finding_button(ui, &finding, 0, false, CheckProfile::Detail).clicked();
         },
       );
       output.textures_delta.clear();

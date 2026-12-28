@@ -1,5 +1,5 @@
 use crate::{
-  diagnostics::{DiagnosticReport, Finding, IssueKind, Marker, analyze},
+  diagnostics::{DiagnosticReport, IssueKind, Marker, analyze},
   geometry::{Point, ViewTransform},
 };
 use eframe::egui;
@@ -48,21 +48,66 @@ fn dense_diagnostic_markers_do_not_create_unbounded_drawing_commands() {
     &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/measurement_demo.dxf"),
   )
   .unwrap();
-  let report = DiagnosticReport {
-    findings: (0..20_000)
-      .map(|_| Finding {
-        kind: IssueKind::OpenContour,
-        marker: Marker::Point(Point::new(10.0, 10.0)),
-        detail: "Плотные диагностические маркеры".into(),
-      })
-      .collect(),
-    ..Default::default()
-  };
+  let mut report = DiagnosticReport::default();
+  for _ in 0..20_000 {
+    report.add(
+      IssueKind::OpenContour,
+      Marker::Point(Point::new(10.0, 10.0)),
+      "Плотные диагностические маркеры".into(),
+    );
+  }
+  report.prepare(&item, None);
   let commands = draw_report(&item, &report);
   assert!(
     commands < 100,
     "Неограниченная подсветка: {commands} команд отрисовки"
   );
+}
+
+#[test]
+fn synthetic_ceiling_diagnostics_preserve_twenty_hexagons_and_r500() {
+  use dxf::{
+    Drawing,
+    entities::{Circle, Entity, EntityType, LwPolyline},
+    enums::{AcadVersion, Units},
+  };
+  let mut drawing = Drawing::new();
+  drawing.header.version = AcadVersion::R2000;
+  drawing.header.default_drawing_units = Units::Millimeters;
+  let centers: Vec<_> = (0..20)
+    .map(|i| Point::new((i % 5) as f64 * 400., (i / 5) as f64 * 400.))
+    .collect();
+  for center in &centers {
+    let mut hexagon = LwPolyline::default();
+    for vertex in 0..6 {
+      let angle = vertex as f64 * std::f64::consts::TAU / 6.;
+      hexagon.vertices.push(dxf::LwPolylineVertex {
+        x: center.x + 150. * angle.cos(),
+        y: center.y + 150. * angle.sin(),
+        ..Default::default()
+      });
+    }
+    hexagon.set_is_closed(true);
+    drawing.add_entity(Entity::new(EntityType::LwPolyline(hexagon)));
+  }
+  drawing.add_entity(Entity::new(EntityType::Circle(Circle {
+    center: dxf::Point::new(-1000., 0., 0.),
+    radius: 500.,
+    ..Default::default()
+  })));
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("ceiling.dxf");
+  drawing.save_file(&path).unwrap();
+  let item = crate::dxf_import::load_dxf(&path).unwrap();
+  assert!(analyze(&item).findings.is_empty());
+  for center in centers {
+    let measurement = crate::region::measure_contour(&item, center).unwrap();
+    assert!((measurement.area - 1.5 * 3_f64.sqrt() * 150_f64.powi(2)).abs() < 1e-6);
+    assert!((measurement.perimeter - 900.).abs() < 1e-6);
+  }
+  let circle = crate::region::measure_contour(&item, Point::new(-1000., 0.)).unwrap();
+  assert!((circle.area - std::f64::consts::PI * 500_f64.powi(2)).abs() < 1e-6);
+  assert!((circle.perimeter - std::f64::consts::TAU * 500.).abs() < 1e-6);
 }
 
 #[test]
@@ -88,6 +133,93 @@ fn heavy_reference_diagnostics_have_a_bounded_render_frame() {
 }
 
 #[test]
+#[ignore = "Нужен локальный DXF_HEAVY_FIXTURE с эталонным планом потолков"]
+fn heavy_reference_groups_navigation_and_hidden_layers() {
+  use crate::diagnostics::{DiagnosticSelection, DiagnosticsState};
+  let path = std::env::var_os("DXF_HEAVY_FIXTURE").expect("Не задан DXF_HEAVY_FIXTURE");
+  let mut item = crate::dxf_import::load_dxf(std::path::Path::new(&path)).unwrap();
+  let mut state = DiagnosticsState::default();
+  state.toggle(std::slice::from_ref(&item));
+  let report = &state.reports[0];
+  let total = report.findings.len();
+  let touches = report
+    .findings
+    .iter()
+    .filter(|finding| {
+      finding.kind == IssueKind::Intersection
+        && finding.detail.starts_with("Касание замкнутых контуров")
+    })
+    .count();
+  println!(
+    "Сообщений: {total}, из них касаний в вершине: {touches}, прежних: {}",
+    total - touches
+  );
+  assert_eq!(item.primitives.len(), 113_151);
+  // В исходном DXF на одно сообщение больше, чем в копии после преобразования DWG.
+  assert!(matches!(total - touches, 436_758 | 436_759));
+  assert!(report.limited && report.incomplete());
+  assert!(report.file_marker(IssueKind::IncompleteGeometry));
+  for kind in IssueKind::ALL {
+    for (row, (original, _)) in report
+      .findings
+      .iter()
+      .enumerate()
+      .filter(|(_, f)| f.kind == kind)
+      .enumerate()
+    {
+      assert_eq!(report.row(Some(kind), row), Some(original));
+    }
+  }
+  for finding in 0..total {
+    assert!(state.navigate(true));
+    assert_eq!(
+      state.take_focus_request(),
+      Some(DiagnosticSelection { item: 0, finding })
+    );
+  }
+  assert_eq!(state.navigation_position(), (total, total));
+  assert!(state.navigate(true));
+  assert_eq!(state.navigation_position(), (1, total));
+  // В счётчик слоя также входят подписи и оформление. Для проверки выбираем
+  // именно слой с наибольшим числом диагностированных коротких участков.
+  let mut per_layer = vec![0usize; item.appearance.layers.len()];
+  for finding in &state.reports[0].findings {
+    if finding.kind == IssueKind::ShortSegment
+      && let Marker::Curve { primitive, .. } = finding.marker
+    {
+      per_layer[item.appearance.styles[primitive].layer] += 1;
+    }
+  }
+  let (layer, hidden) = per_layer
+    .into_iter()
+    .enumerate()
+    .max_by_key(|(_, count)| *count)
+    .unwrap();
+  assert!(hidden > 0);
+  let short = state.reports[0].count(IssueKind::ShortSegment);
+  item.appearance.layers[layer].visible = false;
+  state.set_filter(Some(IssueKind::ShortSegment));
+  state.refresh(std::slice::from_ref(&item));
+  let reduced = &state.reports[0];
+  println!(
+    "После скрытия слоя с {hidden} короткими участками: {} сообщений, неполная проверка: {}",
+    reduced.findings.len(),
+    reduced.incomplete()
+  );
+  assert!(reduced.findings.len() < total);
+  assert!(reduced.count(IssueKind::ShortSegment) <= short - hidden);
+  assert_eq!(
+    state.navigation_position(),
+    (0, reduced.count(IssueKind::ShortSegment))
+  );
+  assert!(state.take_focus_request().is_none());
+  item.appearance.layers[layer].visible = true;
+  state.refresh(std::slice::from_ref(&item));
+  assert_eq!(state.reports[0].findings.len(), total);
+  assert!(state.reports[0].limited);
+}
+
+#[test]
 #[ignore = "Нужен локальный DXF_HEAVY_FIXTURE; производственный чертёж не публикуется"]
 fn heavy_reference_individual_elements_have_area_and_perimeter() {
   use crate::geometry::{MeasureCurve, Primitive};
@@ -106,13 +238,15 @@ fn heavy_reference_individual_elements_have_area_and_perimeter() {
         return None;
       };
       match curves.as_slice() {
-        [MeasureCurve::Round(r)] if r.is_full() && !r.approximate && r.radius > 50.0 => {
+        [MeasureCurve::Round(r)]
+          if r.is_full() && !r.approximate && (r.radius - 500.0).abs() < 1e-7 =>
+        {
           Some((index, *r))
         }
         _ => None,
       }
     })
-    .expect("Не найдена контрольная окружность");
+    .expect("Не найдена контрольная окружность R500");
   let started = std::time::Instant::now();
   let result = crate::region::measure_contour(&item, round.center).unwrap();
   println!(
@@ -165,7 +299,11 @@ fn heavy_reference_hexagonal_ceiling_elements_are_measurable() {
     }
     hexagons.push((index, points, center, lengths[0]));
   }
-  let checked = hexagons.len().min(20);
+  let checked = 20;
+  assert!(
+    hexagons.len() >= checked,
+    "Найдено менее 20 контрольных шестиугольников"
+  );
   let started = std::time::Instant::now();
   for &(index, _, pick, _) in hexagons.iter().take(checked) {
     // В чертеже есть вложенные шестиугольники. Независимо находим меньший по шести полуплоскостям.
@@ -207,11 +345,80 @@ fn heavy_reference_hexagonal_ceiling_elements_are_measurable() {
       )),
     }
   }
-  assert!(checked > 0, "Не найдены контрольные шестиугольники");
   println!(
     "Проверено шестиугольников: {checked}, отказов: {}; время расчётов {:?}",
     errors.len(),
     started.elapsed()
   );
   assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+#[ignore = "Нужен локальный DXF_HEAVY_FIXTURE, время зависит от компьютера"]
+fn heavy_reference_checks_performance() {
+  use std::time::Instant;
+  let path = std::env::var_os("DXF_HEAVY_FIXTURE").expect("Не задан DXF_HEAVY_FIXTURE");
+  let item = crate::dxf_import::load_dxf(std::path::Path::new(&path)).unwrap();
+  let mut state = crate::diagnostics::DiagnosticsState::default();
+  let started = Instant::now();
+  state.toggle(std::slice::from_ref(&item));
+  let report = &state.reports[0];
+  println!(
+    "Анализ {:?}, элементов {}, замечаний {}",
+    started.elapsed(),
+    item.primitives.len(),
+    report.findings.len()
+  );
+  for kind in IssueKind::ALL {
+    println!("  {kind:?} {}", report.count(kind));
+  }
+  let context = egui::Context::default();
+  let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 820.));
+  let center = item.bounds.center();
+  let scale = (980. / item.bounds.width()).min(750. / item.bounds.height()) as f32;
+  let view = ViewTransform {
+    scale,
+    origin: egui::pos2(
+      490. - center.x as f32 * scale,
+      410. + center.y as f32 * scale,
+    ),
+  };
+  // Повторяем замер 0.9.15 с подготовкой сеток на процессоре. Первые три кадра прогревают шрифты.
+  for mode in ["чертёж", "подсветка", "панель", "вместе"] {
+    let mut times = Vec::new();
+    for i in 0..15 {
+      let started = Instant::now();
+      let mut out = context.run_ui(
+        egui::RawInput {
+          screen_rect: Some(rect),
+          ..Default::default()
+        },
+        |ui| {
+          if matches!(mode, "чертёж" | "вместе") {
+            crate::cad_render::paint(ui.painter(), &item, view);
+          }
+          if matches!(mode, "подсветка" | "вместе") {
+            crate::diagnostics_ui::paint_report(ui.painter(), &item, &state.reports[0], view, None);
+          }
+          if matches!(mode, "панель" | "вместе") {
+            ui.set_width(280.);
+            egui::ScrollArea::vertical().show(ui, |ui| {
+              crate::diagnostics_ui::show_legend(ui, &mut state);
+              crate::diagnostics_ui::show_file_report(ui, &state.reports[0], 0, None, None);
+            });
+          }
+        },
+      );
+      out.textures_delta.clear();
+      std::hint::black_box(context.tessellate(out.shapes, out.pixels_per_point));
+      if i >= 3 {
+        times.push(started.elapsed().as_secs_f64() * 1000.);
+      }
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+      "{mode}: медиана {:.2} мс, максимум {:.2} мс",
+      times[6], times[11]
+    );
+  }
 }

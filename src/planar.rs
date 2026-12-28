@@ -205,7 +205,7 @@ pub fn contacts(edges: &[Edge], tolerance: f64) -> Contacts {
   result
 }
 
-fn pair_contacts(a: EdgeShape, b: EdgeShape, tolerance: f64) -> Vec<ContactKind> {
+pub(crate) fn pair_contacts(a: EdgeShape, b: EdgeShape, tolerance: f64) -> Vec<ContactKind> {
   match (a, b) {
     (EdgeShape::Line(a, b), EdgeShape::Line(c, d)) => line_line(a, b, c, d, tolerance),
     (EdgeShape::Line(a, b), EdgeShape::Arc(arc)) | (EdgeShape::Arc(arc), EdgeShape::Line(a, b)) => {
