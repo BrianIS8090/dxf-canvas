@@ -316,12 +316,16 @@ fn finish(mut builder: Builder<'_>) -> SpaceContent {
             }
           }
         }
-        if let Some([start, end]) = builder
-          .appearance
-          .source_curves
-          .get(&index)
-          .and_then(|source| source.seam())
-        {
+        let source = builder.appearance.source_curves.get(&index);
+        // Центр эллиптической дуги может лежать за пределами её видимой части.
+        if let Some(source) = source.filter(|source| source.arc_path) {
+          for &(point, kind) in &source.nodes {
+            if kind == crate::cad_scene::SourceNodeKind::Center {
+              bounds.include(point);
+            }
+          }
+        }
+        if let Some([start, end]) = source.and_then(|source| source.seam()) {
           bounds.include(start);
           bounds.include(end);
         }

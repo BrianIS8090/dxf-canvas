@@ -851,7 +851,7 @@ impl DxfCanvasApp {
         });
         if self.measurements.tool == Tool::Region {
           ui.separator();
-          region_mode_controls(ui, &mut self.measurements);
+          region_mode_controls(ui, &mut self.measurements, &self.items);
         }
       });
   }

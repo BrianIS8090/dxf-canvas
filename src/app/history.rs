@@ -296,10 +296,12 @@ impl DxfCanvasApp {
 
   pub(super) fn measurement_click(&mut self, view: ViewTransform, pointer: Pos2) {
     self.finish_motion();
+    let selected = self.visible_selection();
     if self.measurements.tool == Tool::Align {
-      if let Some(index) = self
-        .measurements
-        .align_click(&mut self.items, view, pointer)
+      if let Some(index) =
+        self
+          .measurements
+          .align_click_selected(&mut self.items, view, pointer, selected)
       {
         if let Some((owner, offset)) = self.measurements.take_alignment() {
           let placement = Placement {
@@ -316,7 +318,9 @@ impl DxfCanvasApp {
       }
     } else {
       let count = self.measurements.completed.len();
-      self.measurements.click(&self.items, view, pointer);
+      self
+        .measurements
+        .click_selected(&self.items, view, pointer, selected);
       if self.measurements.completed.len() > count {
         self.history.push(Action::Dimension);
       }

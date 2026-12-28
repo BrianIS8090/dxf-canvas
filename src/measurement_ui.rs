@@ -3,9 +3,73 @@ use eframe::egui::{self, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKin
 use crate::{
   geometry::{DrawingItem, Point, RoundCurve, ViewTransform},
   line_batch::{paint_path, paint_segment},
-  measurement::{Dimension, DimensionKind, Snap},
+  measurement::{Dimension, DimensionKind, MeasurementState, Snap, level_label},
+  region::RegionElevation,
   theme::Palette,
 };
+
+pub fn show_elevation_choice(
+  context: &egui::Context,
+  items: &[DrawingItem],
+  measurements: &mut MeasurementState,
+) {
+  let Some((index, choices)) = measurements.pending_elevation() else {
+    return;
+  };
+  let Some(item) = items.get(index).filter(|item| item.is_visible()) else {
+    measurements.cancel();
+    return;
+  };
+  let mut choice = None;
+  let mut next = false;
+  let mut cancel = false;
+  egui::Modal::new(egui::Id::new("region_elevation")).show(context, |ui| {
+    ui.set_max_width(440.0);
+    ui.heading("Выбор высоты для измерения");
+    ui.label(format!("Файл №{} · {}", index + 1, item.name));
+    if choices.varying {
+      ui.label("В выбранной области есть объекты с переменной или неизвестной высотой Z. Их можно учесть только в общей проекции.");
+    } else {
+      ui.label("В выбранной области есть объекты на разных высотах Z. В общей проекции они могут перекрывать друг друга или образовать отверстия.");
+    }
+    if !choices.levels.is_empty() {
+      ui.add_space(6.0);
+      ui.strong("Измерить только один уровень");
+      egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+          for &level in &choices.levels {
+            if ui.button(level_label(item, level)).clicked() {
+              choice = Some(RegionElevation::Level(level));
+            }
+          }
+        });
+      });
+    }
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label("В общей проекции все видимые линии выбранной области совмещаются на плоскости XY.");
+    if ui.button("Измерить общую проекцию XY").clicked() {
+      choice = Some(RegionElevation::Projection);
+    }
+    if let Some(message) = &measurements.notice {
+      ui.colored_label(Palette::get(context).warning, message);
+    }
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+      if measurements.region_target().is_some_and(|(_, count)| count > 1) {
+        next = ui.button("Другой файл").clicked();
+      }
+      cancel = ui.button("Отмена").clicked();
+    });
+  });
+  if cancel {
+    measurements.cancel();
+  } else if next {
+    measurements.next_region_target();
+  } else if let Some(choice) = choice {
+    measurements.choose_elevation(items, choice);
+  }
+}
 
 pub fn paint_dimension(
   painter: &Painter,
