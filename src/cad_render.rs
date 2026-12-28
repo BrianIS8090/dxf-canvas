@@ -1,7 +1,7 @@
 use crate::{
   cad_scene::{CadText, EntityStyle},
   geometry::{Bounds, DrawingItem, MeasureCurve, Point, Primitive, ViewTransform},
-  line_batch::clip_line,
+  line_batch::{clip_line, needs_clipping},
   theme::Palette,
 };
 use eframe::egui::{self, Color32, Rect, Stroke};
@@ -308,23 +308,85 @@ fn paint_fill(
   fill: &crate::cad_scene::CadFill,
   color: Color32,
 ) {
-  if !item.appearance.visible(&fill.style)
-    || !painter
-      .clip_rect()
-      .intersects(screen_bounds(fill.bounds, item, view))
-  {
+  if !item.appearance.visible(&fill.style) {
     return;
   }
+  let clip = painter.clip_rect();
+  let bounds = screen_bounds(fill.bounds, item, view);
+  if !clip.intersects(bounds) {
+    return;
+  }
+  let project = |&p: &Point| view.world_to_screen_f64(item.world_point(p));
+  let vertex = |p: Point| egui::epaint::Vertex {
+    pos: p.to_pos2(),
+    uv: egui::epaint::WHITE_UV,
+    color,
+  };
   let mut mesh = egui::Mesh::default();
-  mesh
-    .vertices
-    .extend(fill.vertices.iter().map(|point| egui::epaint::Vertex {
-      pos: view.world_to_screen(item.world_point(*point)),
-      uv: egui::epaint::WHITE_UV,
-      color,
-    }));
-  mesh.indices.clone_from(&fill.indices);
-  painter.add(egui::Shape::mesh(mesh));
+  if !needs_clipping(bounds.min) && !needs_clipping(bounds.max) {
+    mesh
+      .vertices
+      .extend(fill.vertices.iter().map(project).map(vertex));
+    mesh.indices.clone_from(&fill.indices);
+  } else {
+    // Пересекаем отдельно каждый треугольник, сохраняя отверстия, порядок и прозрачность.
+    let points: Vec<_> = fill.vertices.iter().map(project).collect();
+    let mut polygon = Vec::with_capacity(8);
+    let mut buffer = Vec::with_capacity(8);
+    for triangle in fill.indices.chunks_exact(3) {
+      polygon.clear();
+      polygon.extend(triangle.iter().map(|&i| points[i as usize]));
+      clip_polygon(&mut polygon, &mut buffer, clip.expand(1.0));
+      if polygon.len() < 3 {
+        continue;
+      }
+      let base = mesh.vertices.len() as u32;
+      mesh.vertices.extend(polygon.iter().copied().map(vertex));
+      for i in 2..polygon.len() as u32 {
+        mesh.indices.extend([base, base + i - 1, base + i]);
+      }
+    }
+  }
+  if !mesh.is_empty() {
+    painter.add(egui::Shape::mesh(mesh));
+  }
+}
+
+/// Отсечение выпуклого многоугольника четырьмя полуплоскостями окна.
+fn clip_polygon(polygon: &mut Vec<Point>, buffer: &mut Vec<Point>, clip: Rect) {
+  for (vertical, limit, sign) in [
+    (true, clip.min.x, 1.0),
+    (true, clip.max.x, -1.0),
+    (false, clip.min.y, 1.0),
+    (false, clip.max.y, -1.0),
+  ] {
+    let Some(&last) = polygon.last() else {
+      return;
+    };
+    let limit = limit as f64;
+    let distance = |p: Point| ((if vertical { p.x } else { p.y }) - limit) * sign;
+    buffer.clear();
+    let mut a = last;
+    let mut da = distance(a);
+    for &b in polygon.iter() {
+      let db = distance(b);
+      if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+        let t = da / (da - db);
+        let hit = if vertical {
+          Point::new(limit, a.y + (b.y - a.y) * t)
+        } else {
+          Point::new(a.x + (b.x - a.x) * t, limit)
+        };
+        buffer.push(hit);
+      }
+      if db >= 0.0 {
+        buffer.push(b);
+      }
+      a = b;
+      da = db;
+    }
+    std::mem::swap(polygon, buffer);
+  }
 }
 
 struct GeometryPaint<'a> {
@@ -433,14 +495,8 @@ impl GeometryPaint<'_> {
         let mut screen: Vec<_> = projected.clone().map(Point::to_pos2).collect();
         // При большом увеличении концы длинного пути могут уйти далеко за экран.
         // Сохраняем обычные соединения пути, пока ошибка округления меньше 0,02 пикселя.
-        if !all_visible && screen.iter().any(|p| p.x.abs().max(p.y.abs()) > 262_144.0) {
-          let mut projected = projected;
-          if let Some(mut a) = projected.next() {
-            for b in projected {
-              lines.projected_line([a, b], stroke);
-              a = b;
-            }
-          }
+        if !all_visible && screen.iter().copied().any(needs_clipping) {
+          lines.projected_path(projected, stroke);
           return;
         }
         // После перевода f64 в экранные f32 соседние вершины могут совпасть.
@@ -967,6 +1023,44 @@ mod tests {
         _ => None,
       })
       .unwrap()
+  }
+
+  #[test]
+  fn geometry_clipped_fill_preserves_hole_and_visible_area() {
+    let item = dense_hatch_item();
+    let fill = &item.appearance.pattern_hatches[0].overview;
+    let context = egui::Context::default();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
+    let mut output = context.run_ui(Default::default(), |ui| {
+      paint_fill(
+        &ui.painter().with_clip_rect(rect),
+        &item,
+        ViewTransform::new(10.0, rect.center()),
+        fill,
+        Color32::BLUE,
+      );
+    });
+    output.textures_delta.clear();
+    let mut area = 0.0;
+    for shape in output.shapes {
+      if let egui::Shape::Mesh(mesh) = shape.shape {
+        for face in mesh.indices.chunks_exact(3) {
+          let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[face[i] as usize].pos);
+          for p in [a, b, c] {
+            assert!(rect.expand(1.0).contains(p));
+          }
+          let cross = |a: egui::Vec2, b: egui::Vec2| (a.x * b.y - a.y * b.x) as f64;
+          area += cross(b - a, c - a).abs() * 0.5;
+          let signs = [(a, b), (b, c), (c, a)].map(|(p, q)| cross(q - p, rect.center() - p));
+          assert!(!(signs.iter().all(|&s| s > 0.0) || signs.iter().all(|&s| s < 0.0)));
+        }
+      }
+    }
+    // Окно с запасом в один пиксель по периметру и вырез 200 × 200.
+    assert!(
+      (area - (502.0 * 502.0 - 200.0 * 200.0)).abs() < 0.1,
+      "{area}"
+    );
   }
 
   #[test]

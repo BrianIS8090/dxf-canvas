@@ -3,6 +3,7 @@ use eframe::egui::{self, Color32, Painter, Rect, RichText, Stroke, StrokeKind, V
 use crate::{
   diagnostics::{DiagnosticReport, DiagnosticsState, Finding, IssueKind, Marker},
   geometry::{DrawingItem, MeasureCurve, Point, Primitive, ViewTransform},
+  line_batch::{paint_path, paint_segment},
   theme::Palette,
 };
 
@@ -229,7 +230,7 @@ pub fn paint_report(
   transform: ViewTransform,
   filter: Option<IssueKind>,
 ) {
-  let screen = |point| transform.world_to_screen(item.world_point(point));
+  let screen = |point| transform.world_to_screen_f64(item.world_point(point));
   let clip = painter.clip_rect().expand(16.0);
   let mut occupied = std::collections::HashSet::new();
   let mut painted = 0;
@@ -350,7 +351,7 @@ fn paint_marker(
   painter: &Painter,
   item: &DrawingItem,
   marker: &Marker,
-  screen: &impl Fn(Point) -> egui::Pos2,
+  screen: &impl Fn(Point) -> Point,
   stroke: Stroke,
   short: bool,
 ) {
@@ -361,7 +362,7 @@ fn paint_marker(
     Marker::Span(shape) => paint_path(painter, &shape.points(), false, screen, stroke),
     Marker::File => {}
     Marker::Point(point) => {
-      let p = screen(point);
+      let p = screen(point).to_pos2();
       painter.circle(p, 7.0, Palette::get(painter.ctx()).panel, stroke);
       painter.line_segment([p - Vec2::new(3.0, 3.0), p + Vec2::new(3.0, 3.0)], stroke);
       painter.line_segment([p - Vec2::new(3.0, -3.0), p + Vec2::new(3.0, -3.0)], stroke);
@@ -378,7 +379,7 @@ fn paint_marker(
             paint_path(painter, points, *closed, screen, stroke)
           }
           Some(Primitive::Point(point)) => {
-            painter.circle_stroke(screen(*point), 6.0, stroke);
+            painter.circle_stroke(screen(*point).to_pos2(), 6.0, stroke);
           }
           None => {}
         }
@@ -391,7 +392,8 @@ fn paint_marker(
         match curve {
           MeasureCurve::Line { start, end } => {
             let (a, b) = (screen(*start), screen(*end));
-            painter.line_segment([a, b], stroke);
+            paint_segment(painter, [a, b], stroke);
+            let (a, b) = (a.to_pos2(), b.to_pos2());
             if a.distance(b) < 14.0 {
               painter.rect_stroke(
                 Rect::from_center_size(a.lerp(b, 0.5), Vec2::splat(12.0)),
@@ -408,7 +410,7 @@ fn paint_marker(
             paint_path(painter, &points, curve.is_full(), screen, stroke);
             if short {
               painter.circle_stroke(
-                screen(curve.point_at(curve.start + curve.sweep * 0.5)),
+                screen(curve.point_at(curve.start + curve.sweep * 0.5)).to_pos2(),
                 7.0,
                 stroke,
               );
@@ -417,7 +419,7 @@ fn paint_marker(
           MeasureCurve::Polyline { points, closed } => {
             paint_path(painter, points, *closed, screen, stroke);
             if short && let Some(point) = points.first() {
-              painter.circle_stroke(screen(*point), 7.0, stroke);
+              painter.circle_stroke(screen(*point).to_pos2(), 7.0, stroke);
             }
           }
         }
@@ -437,7 +439,7 @@ pub fn paint_selected_finding(
   let Some(bounds) = finding.marker.bounds(item) else {
     return;
   };
-  let screen = |point| transform.world_to_screen(item.world_point(point));
+  let screen = |point| transform.world_to_screen_f64(item.world_point(point));
   let region = transformed_marker_rect(item, transform, bounds);
   let selected_color = color(painter.ctx(), finding.kind);
   // Контрастный ореол отделяет активное замечание от соседних цветных предупреждений.
@@ -489,20 +491,6 @@ pub fn paint_selected_finding(
     Palette::get(painter.ctx()).panel,
   );
   painter.galley(position, label, selected_color);
-}
-
-fn paint_path(
-  painter: &Painter,
-  points: &[Point],
-  closed: bool,
-  screen: &impl Fn(Point) -> egui::Pos2,
-  stroke: Stroke,
-) {
-  let mut points: Vec<_> = points.iter().copied().map(screen).collect();
-  if closed && let Some(first) = points.first().copied() {
-    points.push(first);
-  }
-  painter.add(egui::Shape::line(points, stroke));
 }
 
 fn transformed_marker_rect(

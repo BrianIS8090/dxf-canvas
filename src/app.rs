@@ -877,10 +877,24 @@ fn draw_item(
 
   if selected {
     let handles = selection_handles(item, transform);
-    painter.add(egui::Shape::closed_line(
-      vec![handles[0].1, handles[1].1, handles[3].1, handles[2].1],
-      Stroke::new(1.3, Palette::get(painter.ctx()).accent),
-    ));
+    let frame = Stroke::new(1.3, Palette::get(painter.ctx()).accent);
+    if handles
+      .iter()
+      .any(|(_, p)| crate::line_batch::needs_clipping(*p))
+    {
+      crate::line_batch::paint_path(
+        painter,
+        &selection_bounds(item, transform).corners(),
+        true,
+        &|p| transform.world_to_screen_f64(item.world_point(p)),
+        frame,
+      );
+    } else {
+      painter.add(egui::Shape::closed_line(
+        vec![handles[0].1, handles[1].1, handles[3].1, handles[2].1],
+        frame,
+      ));
+    }
     for (_, position) in handles {
       let handle = Rect::from_center_size(position, Vec2::splat(RESIZE_HANDLE_SIZE));
       painter.rect_filled(handle, 1.0, Palette::get(painter.ctx()).panel);
@@ -933,10 +947,15 @@ fn item_screen_rect(item: &DrawingItem, transform: ViewTransform) -> Rect {
   )
 }
 
-fn selection_handles(item: &DrawingItem, transform: ViewTransform) -> [(ResizeCorner, Pos2); 4] {
+fn selection_bounds(item: &DrawingItem, transform: ViewTransform) -> Bounds {
   let padding = 5.0 / transform.local_scale(item).max(1.0e-12);
   let min = Point::new(item.bounds.min.x - padding, item.bounds.min.y - padding);
   let max = Point::new(item.bounds.max.x + padding, item.bounds.max.y + padding);
+  Bounds { min, max }
+}
+
+fn selection_handles(item: &DrawingItem, transform: ViewTransform) -> [(ResizeCorner, Pos2); 4] {
+  let Bounds { min, max } = selection_bounds(item, transform);
   [
     (ResizeCorner::TopLeft, Point::new(min.x, max.y)),
     (ResizeCorner::TopRight, max),
@@ -1203,6 +1222,155 @@ mod tests {
       ));
     app.diagnostics.toggle(&app.items);
     app
+  }
+
+  #[test]
+  fn geometry_far_edges_coincide_in_drawing_masks_and_overlays() {
+    use crate::{
+      cad_scene::{CadFill, DrawStep},
+      diagnostics::{Finding, IssueKind, Marker},
+      geometry::MeasureCurve,
+      measurement::{Dimension, DimensionKind},
+      region::RegionMeasurement,
+    };
+    let start = Point::new(-1_000_000.0, -1_000_000.02);
+    let end = Point::new(1_000_000.0, 999_999.98);
+    let third = Point::new(-1_000_000.0, 999_999.98);
+    let mut drawing = item("edges.dxf", Point::default());
+    drawing.bounds = Bounds::from_points([start, end]).unwrap();
+    drawing.primitives = vec![Primitive::Path {
+      points: vec![start, end],
+      closed: false,
+      curves: vec![MeasureCurve::Line { start, end }],
+    }];
+    let context = egui::Context::default();
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(500.0));
+    let view = ViewTransform::new(1000.0, rect.center());
+    // Сечение при X = 250 проходит через диагональ в Y = 270.
+    // Учитываем толщину штриха по середине сечения, у заливки берём нижнюю границу.
+    let section = |paint: &dyn Fn(&egui::Painter), filled: bool| {
+      let mut output = context.run_ui(Default::default(), |ui| {
+        paint(&ui.painter().with_clip_rect(rect))
+      });
+      output.textures_delta.clear();
+      let mut ys = Vec::new();
+      let mut edge = |a: Pos2, b: Pos2| {
+        let t = (250.0 - a.x as f64) / (b.x as f64 - a.x as f64);
+        if (0.0..=1.0).contains(&t) {
+          let y = a.y as f64 + t * (b.y as f64 - a.y as f64);
+          if (0.0..=500.0).contains(&y) {
+            ys.push(y);
+          }
+        }
+      };
+      for shape in output.shapes {
+        match shape.shape {
+          egui::Shape::Mesh(mesh) => {
+            for triangle in mesh.indices.chunks_exact(3) {
+              for i in 0..3 {
+                let vertex = |j| mesh.vertices[triangle[j] as usize].pos;
+                edge(vertex(i), vertex((i + 1) % 3));
+              }
+            }
+          }
+          egui::Shape::LineSegment { points, .. } => edge(points[0], points[1]),
+          egui::Shape::Path(path) => {
+            for pair in path.points.windows(2) {
+              edge(pair[0], pair[1]);
+            }
+          }
+          _ => {}
+        }
+      }
+      let bottom = ys
+        .iter()
+        .copied()
+        .reduce(f64::max)
+        .expect("Сечение не пересекает видимый участок");
+      if filled {
+        bottom
+      } else {
+        (bottom + ys.into_iter().reduce(f64::min).unwrap()) * 0.5
+      }
+    };
+    let line = section(&|p| crate::cad_render::paint(p, &drawing, view), false);
+    assert!((line - 270.0).abs() < 0.5);
+    let mut edges = Vec::new();
+    for (name, marker) in [
+      (
+        "линия замечания",
+        Marker::Curve {
+          primitive: 0,
+          curve: 0,
+        },
+      ),
+      ("контур замечания", Marker::Primitive(0)),
+    ] {
+      let finding = Finding {
+        kind: IssueKind::Duplicate,
+        marker,
+        detail: String::new(),
+      };
+      edges.push((
+        name,
+        section(
+          &|p| paint_selected_finding(p, &drawing, &finding, 0, view, rect),
+          false,
+        ),
+      ));
+    }
+    edges.push((
+      "совмещение",
+      section(
+        &|p| geometry_ui::paint_alignment(p, &drawing, view, Point::default(), None, rect.center()),
+        false,
+      ),
+    ));
+    let mut dimension = Dimension::linear(0, start, end, Point::new(0.0, -0.02));
+    edges.push((
+      "размер",
+      section(
+        &|p| paint_dimension(p, &dimension, &drawing, view, 14.0, true),
+        false,
+      ),
+    ));
+    dimension.kind = DimensionKind::Region(Arc::new(RegionMeasurement {
+      area: 1.0,
+      perimeter: 1.0,
+      holes: 0,
+      approximate: false,
+      contour_only: false,
+      boundaries: vec![vec![start, end, third, start]],
+      slit_count: 0,
+      slit_length: 0.0,
+      slits: vec![],
+    }));
+    edges.push((
+      "граница области",
+      section(
+        &|p| paint_dimension(p, &dimension, &drawing, view, 14.0, true),
+        false,
+      ),
+    ));
+    let fill = CadFill {
+      vertices: vec![start, end, third],
+      indices: vec![0, 1, 2],
+      bounds: drawing.bounds,
+      style: Default::default(),
+    };
+    drawing.appearance.fills.push(fill.clone());
+    drawing.appearance.masks.push(fill);
+    for (name, step) in [("заливка", DrawStep::Fill(0)), ("маска", DrawStep::Mask(0))] {
+      drawing.appearance.draw_steps = vec![step];
+      edges.push((
+        name,
+        section(&|p| crate::cad_render::paint(p, &drawing, view), true),
+      ));
+    }
+    assert!(
+      edges.iter().all(|(_, y)| (y - line).abs() <= 0.5),
+      "Линия {line}, остальные {edges:?}"
+    );
   }
 
   #[test]

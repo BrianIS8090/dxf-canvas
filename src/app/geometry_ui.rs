@@ -4,6 +4,7 @@ use super::*;
 use crate::{
   cad_scene::SourceNodeKind as Kind,
   geometry::{MeasureCurve, Primitive},
+  line_batch::{paint_path, paint_segment},
 };
 
 pub(super) fn paint_alignment(
@@ -15,23 +16,27 @@ pub(super) fn paint_alignment(
   pointer: Pos2,
 ) {
   let palette = Palette::get(painter.ctx());
-  let start = view.world_to_screen(item.world_point(anchor));
+  let start = view.world_to_screen_f64(item.world_point(anchor));
   let end = target.unwrap_or(pointer);
-  let delta = end - start;
   let color = if target.is_some() {
     palette.success
   } else {
     palette.muted
   };
   let moved = ViewTransform::centered(view.scale, end, item.world_point(anchor));
-  let screen = |p| moved.world_to_screen(item.world_point(p));
-  if delta.length() > 1.0 {
-    painter.line_segment([start, end], Stroke::new(1.2, color));
+  let screen = |p| moved.world_to_screen_f64(item.world_point(p));
+  if start.to_pos2().distance(end) > 1.0 {
+    paint_segment(
+      painter,
+      [start, Point::new(end.x as f64, end.y as f64)],
+      Stroke::new(1.2, color),
+    );
   }
   // Крупные планы предварительно показываем рамкой, без повторной отрисовки всего файла.
   let corners = item.bounds.corners().map(screen);
   for i in 0..4 {
-    painter.line_segment(
+    paint_segment(
+      painter,
       [corners[i], corners[(i + 1) % 4]],
       Stroke::new(1.0, color.gamma_multiply(0.65)),
     );
@@ -46,32 +51,20 @@ pub(super) fn paint_alignment(
     }
     match primitive {
       Primitive::Point(p) => {
-        painter.circle_filled(screen(*p), 2.0, color);
+        painter.circle_filled(screen(*p).to_pos2(), 2.0, color);
       }
       Primitive::Path { points, closed, .. } => {
         if points.len() > remaining {
           break;
         }
         remaining -= points.len();
-        let mut path: Vec<_> = points
-          .iter()
-          .copied()
-          .map(screen)
-          .filter(|p| p.is_finite())
-          .collect();
-        path.dedup();
-        if *closed
-          && path.first() != path.last()
-          && let Some(&first) = path.first()
-        {
-          path.push(first);
-        }
-        if path.len() >= 2 {
-          painter.add(egui::Shape::line(
-            path,
-            Stroke::new(1.2, color.gamma_multiply(0.65)),
-          ));
-        }
+        paint_path(
+          painter,
+          points,
+          *closed,
+          &screen,
+          Stroke::new(1.2, color.gamma_multiply(0.65)),
+        );
       }
     }
   }
@@ -216,16 +209,13 @@ pub(super) fn paint_source(painter: &egui::Painter, item: &DrawingItem, view: Vi
       return;
     }
     arc_budget -= points.len();
-    let mut positions: Vec<_> = points
-      .iter()
-      .copied()
-      .map(screen)
-      .filter(|p| p.is_finite())
-      .collect();
-    positions.dedup();
-    if positions.len() >= 2 {
-      painter.add(egui::Shape::line(positions, Stroke::new(2.0, arc_color)));
-    }
+    paint_path(
+      painter,
+      points,
+      false,
+      &|p| view.world_to_screen_f64(item.world_point(p)),
+      Stroke::new(2.0, arc_color),
+    );
   };
   for i in candidates {
     if !item.appearance.primitive_diagnostic(i) {

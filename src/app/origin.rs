@@ -259,18 +259,22 @@ impl OriginCheck {
         .and_then(|id| item.appearance.elevations.get(id))
       && item.appearance.visible(&object.style)
     {
-      let center = screen(object.bounds.center());
-      if center.is_finite() {
-        painter.line_segment([zero, center], Stroke::new(1.2, palette.accent));
-        painter.circle_stroke(center, 5.0, Stroke::new(2.0, palette.accent));
-        let corners = object.bounds.corners().map(screen);
-        for i in 0..4 {
-          let a = corners[i];
-          let b = corners[(i + 1) % 4];
-          if a.is_finite() && b.is_finite() && a != b {
-            painter.line_segment([a, b], Stroke::new(2.0, palette.accent));
-          }
-        }
+      let project = |p| view.world_to_screen_f64(item.world_point(p));
+      let center = project(object.bounds.center());
+      if center.to_pos2().is_finite() {
+        crate::line_batch::paint_segment(
+          painter,
+          [project(Point::default()), center],
+          Stroke::new(1.2, palette.accent),
+        );
+        painter.circle_stroke(center.to_pos2(), 5.0, Stroke::new(2.0, palette.accent));
+        crate::line_batch::paint_path(
+          painter,
+          &object.bounds.corners(),
+          true,
+          &project,
+          Stroke::new(2.0, palette.accent),
+        );
       }
     }
     if clip.contains(zero) {

@@ -2,6 +2,7 @@ use eframe::egui::{self, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKin
 
 use crate::{
   geometry::{DrawingItem, Point, RoundCurve, ViewTransform},
+  line_batch::{paint_path, paint_segment},
   measurement::{Dimension, DimensionKind, Snap},
   theme::Palette,
 };
@@ -20,7 +21,8 @@ pub fn paint_dimension(
     Palette::get(painter.ctx()).dimension
   };
   let stroke = Stroke::new(1.3, color);
-  let screen = |point: Point| transform.world_to_screen(item.world_point(point));
+  let screen = |point: Point| transform.world_to_screen_f64(item.world_point(point));
+  let segment = |a, b| paint_segment(painter, [a, b], stroke);
   let label_position = match dimension.kind {
     DimensionKind::Linear { start, end } => {
       let length = (end.x - start.x).hypot(end.y - start.y);
@@ -40,28 +42,34 @@ pub fn paint_dimension(
         end.x + normal.x * offset,
         end.y + normal.y * offset,
       ));
-      let direction = (db - da).normalized();
-      let outside = da.distance(db) < 65.0;
+      let direction = direction(da, db);
+      let outside = length * transform.local_scale(item) < 65.0;
       for (source, target) in [(a, da), (b, db)] {
-        let extension = (target - source).normalized();
-        painter.line_segment([source + extension * 3.0, target + extension * 6.0], stroke);
-        painter.circle_filled(source, 2.0, color);
+        let extension = unit_vector(source, target);
+        segment(
+          shifted(source, extension * 3.0),
+          shifted(target, extension * 6.0),
+        );
+        painter.circle_filled(source.to_pos2(), 2.0, color);
       }
       let extra = if outside { 14.0 } else { 0.0 };
-      painter.line_segment([da - direction * extra, db + direction * extra], stroke);
+      segment(
+        shifted(da, -direction * extra),
+        shifted(db, direction * extra),
+      );
       let arrow_sign = if outside { -1.0 } else { 1.0 };
-      arrow(painter, da, direction * arrow_sign, color);
-      arrow(painter, db, -direction * arrow_sign, color);
+      arrow(painter, da.to_pos2(), direction * arrow_sign, color);
+      arrow(painter, db.to_pos2(), -direction * arrow_sign, color);
       let middle = Point::new(
         (start.x + end.x) * 0.5 + normal.x * offset,
         (start.y + end.y) * 0.5 + normal.y * offset,
       );
-      screen(middle) + Vec2::new(0.0, -font_size * 0.8 - 4.0)
+      screen(middle).to_pos2() + Vec2::new(0.0, -font_size * 0.8 - 4.0)
     }
     DimensionKind::Round { curve, diameter } => {
       let center = screen(curve.center);
       let label = screen(dimension.label);
-      center_mark(painter, center, color);
+      center_mark(painter, center.to_pos2(), color);
       if diameter {
         let edge = curve.nearest(dimension.label);
         let a = screen(Point::new(
@@ -69,26 +77,31 @@ pub fn paint_dimension(
           2.0 * curve.center.y - edge.y,
         ));
         let b = screen(edge);
-        let direction = unit(b - a);
+        let direction = direction(a, b);
         let outside = curve.radius * transform.local_scale(item) * 2.0 < 65.0;
         let extra = if outside { 14.0 } else { 0.0 };
-        painter.line_segment([a - direction * extra, b + direction * extra], stroke);
-        painter.line_segment([b, label], stroke);
+        segment(
+          shifted(a, -direction * extra),
+          shifted(b, direction * extra),
+        );
+        segment(b, label);
         let sign = if outside { -1.0 } else { 1.0 };
-        arrow(painter, a, direction * sign, color);
-        arrow(painter, b, -direction * sign, color);
+        arrow(painter, a.to_pos2(), direction * sign, color);
+        arrow(painter, b.to_pos2(), -direction * sign, color);
       } else {
         let edge = screen(curve.nearest(dimension.label));
-        painter.line_segment([center, edge], stroke);
-        painter.line_segment([edge, label], stroke);
-        let base_direction = if label.distance(center) > edge.distance(center) {
-          unit(label - edge)
+        segment(center, edge);
+        segment(edge, label);
+        let base_direction = if (label.x - center.x).hypot(label.y - center.y)
+          > curve.radius * transform.local_scale(item)
+        {
+          direction(edge, label)
         } else {
-          unit(center - edge)
+          direction(edge, center)
         };
-        arrow(painter, edge, base_direction, color);
+        arrow(painter, edge.to_pos2(), base_direction, color);
       }
-      label
+      label.to_pos2()
     }
     DimensionKind::Angle {
       first,
@@ -96,36 +109,47 @@ pub fn paint_dimension(
       last,
     } => {
       let center = screen(vertex);
-      let radius = center.distance(screen(dimension.label)).max(24.0);
+      let label = screen(dimension.label);
+      let radius = (label.x - center.x).hypot(label.y - center.y).max(24.0);
       let start = (first.y - vertex.y).atan2(first.x - vertex.x) + item.rotation.radians();
       let sweep = crate::measurement::angle_radians(first, vertex, last);
       let points: Vec<_> = (0..=64)
         .map(|i| {
           let angle = start + sweep * i as f64 / 64.0;
-          center + Vec2::new(angle.cos() as f32, -angle.sin() as f32) * radius
+          Point::new(
+            center.x + angle.cos() * radius,
+            center.y - angle.sin() * radius,
+          )
         })
         .collect();
       for (source, endpoint) in [(screen(first), points[0]), (screen(last), points[64])] {
-        painter.line_segment([center, source], stroke);
-        painter.line_segment([source, endpoint], stroke);
+        segment(center, source);
+        segment(source, endpoint);
       }
-      arrow(painter, points[0], unit(points[1] - points[0]), color);
-      arrow(painter, points[64], unit(points[63] - points[64]), color);
+      arrow(
+        painter,
+        points[0].to_pos2(),
+        direction(points[0], points[1]),
+        color,
+      );
+      arrow(
+        painter,
+        points[64].to_pos2(),
+        direction(points[64], points[63]),
+        color,
+      );
       let middle = points[32];
-      painter.add(egui::Shape::line(points, stroke));
-      center_mark(painter, center, color);
-      middle + unit(middle - center) * (font_size + 8.0)
+      paint_path(painter, &points, false, &|p| p, stroke);
+      center_mark(painter, center.to_pos2(), color);
+      middle.to_pos2() + direction(center, middle) * (font_size + 8.0)
     }
     DimensionKind::Region(ref region) => {
       if preview {
         for boundary in region.boundaries.iter().chain(&region.slits) {
-          painter.add(egui::Shape::line(
-            boundary.iter().copied().map(&screen).collect(),
-            Stroke::new(2.5, color),
-          ));
+          paint_path(painter, boundary, false, &screen, Stroke::new(2.5, color));
         }
       }
-      screen(dimension.label)
+      screen(dimension.label).to_pos2()
     }
   };
   paint_label(
@@ -150,12 +174,22 @@ fn arrow(painter: &Painter, tip: Pos2, base_direction: Vec2, color: Color32) {
   ));
 }
 
-fn unit(vector: Vec2) -> Vec2 {
-  if vector.length_sq() < 1.0e-12 {
-    Vec2::X
-  } else {
-    vector.normalized()
+fn shifted(point: Point, delta: Vec2) -> Point {
+  Point::new(point.x + delta.x as f64, point.y + delta.y as f64)
+}
+
+fn unit_vector(a: Point, b: Point) -> Vec2 {
+  let (x, y) = (b.x - a.x, b.y - a.y);
+  let length = x.hypot(y);
+  if length < 1.0e-6 {
+    return Vec2::ZERO;
   }
+  Vec2::new((x / length) as f32, (y / length) as f32)
+}
+
+fn direction(a: Point, b: Point) -> Vec2 {
+  let unit = unit_vector(a, b);
+  if unit == Vec2::ZERO { Vec2::X } else { unit }
 }
 
 fn paint_label(painter: &Painter, center: Pos2, text: String, font_size: f32, color: Color32) {
@@ -209,17 +243,16 @@ pub fn paint_round_highlight(
   item: &DrawingItem,
   transform: ViewTransform,
 ) {
-  let points = (0..=96)
-    .map(|index| {
-      transform.world_to_screen(
-        item.world_point(curve.point_at(curve.start + curve.sweep * index as f64 / 96.0)),
-      )
-    })
-    .collect();
-  painter.add(egui::Shape::line(
-    points,
+  let points = std::array::from_fn::<_, 97, _>(|index| {
+    curve.point_at(curve.start + curve.sweep * index as f64 / 96.0)
+  });
+  paint_path(
+    painter,
+    &points,
+    false,
+    &|p| transform.world_to_screen_f64(item.world_point(p)),
     Stroke::new(2.5, Palette::get(painter.ctx()).success),
-  ));
+  );
 }
 
 #[cfg(test)]
