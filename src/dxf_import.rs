@@ -33,6 +33,7 @@ pub(crate) struct Transform2 {
   d: f64,
   tx: f64,
   ty: f64,
+  horizontal: bool,
 }
 
 impl Transform2 {
@@ -43,6 +44,7 @@ impl Transform2 {
     d: 1.0,
     tx: 0.0,
     ty: 0.0,
+    horizontal: true,
   };
 
   pub(crate) fn apply(self, point: Point) -> Point {
@@ -71,6 +73,7 @@ impl Transform2 {
       d: self.a / determinant,
       tx: (self.c * self.ty - self.d * self.tx) / determinant,
       ty: (self.b * self.tx - self.a * self.ty) / determinant,
+      horizontal: self.horizontal,
     };
     [result.a, result.b, result.c, result.d, result.tx, result.ty]
       .iter()
@@ -78,7 +81,7 @@ impl Transform2 {
       .then_some(result)
   }
 
-  pub(crate) fn from_axes(x: Point, y: Point, origin: Point) -> Self {
+  pub(crate) fn from_axes(x: Point, y: Point, origin: Point, horizontal: bool) -> Self {
     Self {
       a: x.x,
       b: x.y,
@@ -86,10 +89,15 @@ impl Transform2 {
       d: y.y,
       tx: origin.x,
       ty: origin.y,
+      horizontal,
     }
   }
 
   fn round(self, curve: RoundCurve) -> Option<RoundCurve> {
+    // Растяжение может компенсировать наклон в проекции, но сама окружность не горизонтальна.
+    if !self.horizontal {
+      return None;
+    }
     let sx = self.a.hypot(self.b);
     let sy = self.c.hypot(self.d);
     let dot = self.a * self.c + self.b * self.d;
@@ -359,6 +367,7 @@ pub(crate) fn append_entity(
           approximate: false,
         },
         transform.in_ocs(&circle.normal).plane(circle.center.z),
+        units,
       );
     }
     EntityType::Arc(arc) => {
@@ -373,6 +382,7 @@ pub(crate) fn append_entity(
           approximate: false,
         },
         transform.in_ocs(&arc.normal).plane(arc.center.z),
+        units,
       );
     }
     EntityType::Ellipse(ellipse) => {
@@ -384,10 +394,15 @@ pub(crate) fn append_entity(
         transform.vector_xy(&ellipse.major_axis),
         transform.vector_xy(&minor),
         transform.xy(&ellipse.center),
+        false,
       );
-      let start = ellipse.start_parameter;
-      let sweep = positive_sweep(start, ellipse.end_parameter);
-      push_ellipse(output, axes, start, sweep, units);
+      push_ellipse(
+        output,
+        axes,
+        ellipse.start_parameter,
+        ellipse.end_parameter,
+        units,
+      );
     }
     EntityType::LwPolyline(polyline) => {
       let vertices: Vec<_> = polyline
@@ -659,16 +674,16 @@ fn push_ellipse(
   output: &mut Vec<Primitive>,
   axes: Transform2,
   start: f64,
-  sweep: f64,
+  end: f64,
   units: LengthUnit,
 ) {
   use std::f64::consts::TAU;
+  let sweep = positive_sweep(start, end);
   let tolerance = crate::diagnostics::JOIN_TOLERANCE / units.factor();
   // Неполный оборот сохраняет оба конца. Стыковку в пределах допуска проверяет граф детали.
   let at = |angle: f64| axes.apply(point(angle.cos(), angle.sin()));
-  let closed = sweep == TAU
-    || ((TAU - sweep).abs() <= 1e-12
-      && crate::planar::distance(at(start), at(start + sweep)) <= tolerance);
+  let closed = (end - start).abs() == TAU
+    || ((TAU - sweep).abs() <= 1e-12 && crate::planar::distance(at(start), at(end)) <= tolerance);
   // Верхняя оценка отклонения хорды от кривой — max|p''| * шаг² / 8.
   // Норма обеих осей учитывает сдвиг угла между ними при неравномерном масштабе.
   let radius = axes.a.hypot(axes.b).hypot(axes.c.hypot(axes.d));
@@ -677,25 +692,37 @@ fn push_ellipse(
     .next_multiple_of(4);
   let segments = ((full as f64 * sweep.abs() / TAU).ceil() as usize).clamp(4, full);
   let mut points = sample_parametric(start, start + sweep, segments, at);
-  if closed {
-    points[segments] = points[0];
-  }
+  points[segments] = if closed { points[0] } else { at(end) };
   push_path(output, points, closed);
 }
 
-fn push_round(output: &mut Vec<Primitive>, curve: RoundCurve, transform: Transform2) {
+fn push_round(
+  output: &mut Vec<Primitive>,
+  curve: RoundCurve,
+  transform: Transform2,
+  units: LengthUnit,
+) {
+  let Some(round) = transform.round(curve) else {
+    let axes = Transform2::from_axes(
+      transform.vector(point(curve.radius, 0.0)),
+      transform.vector(point(0.0, curve.radius)),
+      transform.apply(curve.center),
+      false,
+    );
+    push_ellipse(output, axes, curve.start, curve.start + curve.sweep, units);
+    return;
+  };
   let points = sample_parametric(
     curve.start,
     curve.start + curve.sweep,
     curve_segment_count(curve.sweep),
     |angle| transform.apply(curve.point_at(angle)),
   );
-  push_path(output, points, curve.is_full());
-  if let (Some(curve), Some(Primitive::Path { curves, .. })) =
-    (transform.round(curve), output.last_mut())
-  {
-    *curves = vec![MeasureCurve::Round(curve)];
-  }
+  output.push(Primitive::Path {
+    points,
+    closed: round.is_full(),
+    curves: vec![MeasureCurve::Round(round)],
+  });
 }
 
 fn recognize_circular_spline(points: &[Point]) -> Option<RoundCurve> {
@@ -804,6 +831,7 @@ const fn point(x: f64, y: f64) -> Point {
 }
 
 #[cfg(test)]
+#[path = "dxf_import/projection_tests.rs"]
 mod projection_tests;
 
 #[cfg(test)]

@@ -209,6 +209,50 @@ fn assert_open_ellipse(item: &DrawingItem, index: usize, gap: f64, center: Point
 }
 
 #[test]
+fn elevation_tilt_compensated_by_scaling_does_not_create_a_flat_hole() {
+  let insert = Insert {
+    y_scale_factor: 1.25,
+    ..tilted()
+  };
+  let item = imported(
+    vec![EntityType::Circle(Circle {
+      radius: 1000.0,
+      ..Default::default()
+    })],
+    Some(insert),
+    Units::Millimeters,
+  );
+  let z = item.appearance.elevations[0].range.unwrap();
+  assert_eq!((z.min, z.max), (-750.0, 750.0));
+  assert!(matches!(
+    path(&item, 0).1,
+    [MeasureCurve::Polyline { closed: true, .. }]
+  ));
+}
+
+#[test]
+fn ellipse_from_nonuniform_circle_has_the_same_area_accuracy() {
+  let insert = Insert {
+    name: "Projected".into(),
+    rotation: 32.0,
+    x_scale_factor: -2.0,
+    ..Default::default()
+  };
+  let item = imported(
+    vec![EntityType::Circle(Circle {
+      radius: 500.0,
+      ..Default::default()
+    })],
+    Some(insert),
+    Units::Millimeters,
+  );
+  assert!(item.appearance.source_curves[&0].seam().is_none());
+  let result = measure_region(&item, Point::default()).unwrap();
+  assert!(result.approximate);
+  assert!((result.area / (PI * 1000.0 * 500.0) - 1.0).abs() <= 0.0001);
+}
+
+#[test]
 fn elevation_spatial_vertices_and_control_points_are_projected_with_individual_z() {
   let mut drawing = Drawing::new();
   let mut poly = dxf::entities::Polyline {
@@ -263,14 +307,55 @@ fn ellipse_tiny_angular_gap_at_large_scale_stays_open_and_bounded() {
   let mut drawing = Drawing::new();
   drawing.header.default_drawing_units = Units::Millimeters;
   drawing.add_entity(Entity::new(ellipse(1e12, 0.8, TAU - 1e-13)));
+  drawing.add_entity(Entity::new(ellipse(1e12, 0.8, TAU + 1e-13)));
   let (geometry, appearance, _) = crate::dxf_scene::extract(&drawing, &Default::default());
-  let Primitive::Path { points, .. } = &geometry[0] else {
-    panic!()
-  };
-  assert!(distance(points[0], *points.last().unwrap()) > 0.01);
-  assert!(points[points.len() / 2].x < -0.99e12);
-  assert!(appearance.source_curves[&0].seam().is_none());
-  assert!(points.len() <= 4097);
+  assert_eq!(geometry.len(), 2);
+  for (index, primitive) in geometry.iter().enumerate() {
+    let Primitive::Path { points, .. } = primitive else {
+      panic!()
+    };
+    assert!(distance(points[0], *points.last().unwrap()) > 0.01);
+    assert!(points[points.len() / 2].x < -0.99e12);
+    assert!(appearance.source_curves[&index].seam().is_none());
+    assert!(points.len() <= 2049);
+  }
+}
+
+#[test]
+fn ellipse_angular_limits_preserve_wrapped_arcs_and_rounded_full_turns() {
+  for (start, end, closed) in [
+    (0.7, 0.7 + TAU, true),
+    (0.0, (TAU * 1e12).round() / 1e12, true),
+    (0.0, TAU - 3e-13, true),
+    (0.0, 1e-13, false),
+    (1.5 * PI, 0.5 * PI, false),
+    (0.5, 0.5 - 0.00008, false),
+  ] {
+    let mut drawing = Drawing::new();
+    drawing.header.default_drawing_units = Units::Millimeters;
+    drawing.add_entity(Entity::new(EntityType::Ellipse(Ellipse {
+      major_axis: Vector::new(1000.0, 0.0, 0.0),
+      normal: Vector::new(0.0, 0.0, -1.0),
+      minor_axis_ratio: 0.8,
+      start_parameter: start,
+      end_parameter: end,
+      ..Default::default()
+    })));
+    let (geometry, appearance, _) = crate::dxf_scene::extract(&drawing, &Default::default());
+    let Primitive::Path { points, .. } = &geometry[0] else {
+      panic!()
+    };
+    let at = |angle: f64| point(1000.0 * angle.cos(), -800.0 * angle.sin());
+    near(points[0], at(start));
+    near(*points.last().unwrap(), at(end));
+    assert_eq!(appearance.source_curves[&0].seam().is_some(), closed);
+    if start == 1.5 * PI {
+      near(points[points.len() / 2], point(1000.0, 0.0));
+    }
+    if end == 1e-13 {
+      assert!(points.iter().all(|p| p.x > 999.99));
+    }
+  }
 }
 
 #[test]

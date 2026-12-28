@@ -99,11 +99,14 @@ impl Transform3 {
   }
 
   pub fn plane(self, elevation: f64) -> crate::dxf_import::Transform2 {
-    let [x, y, _] = self.0;
+    let [x, y, z] = self.0;
+    let horizontal =
+      (0..2).all(|axis| z[axis].abs() <= 64.0 * f64::EPSILON * x[axis].abs().max(y[axis].abs()));
     crate::dxf_import::Transform2::from_axes(
       Point::new(x[0], y[0]),
       Point::new(x[1], y[1]),
       Point::new(x[2] * elevation + x[3], y[2] * elevation + y[3]),
+      horizontal,
     )
   }
 
