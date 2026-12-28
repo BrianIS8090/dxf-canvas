@@ -29,6 +29,8 @@ mod geometry_ui;
 mod history;
 mod origin;
 mod space_dimensions;
+#[cfg(test)]
+mod visibility_tests;
 mod workspace_ui;
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +69,9 @@ enum CanvasInteraction {
   },
   RotateItem {
     index: usize,
+    center_local: Point,
+    center_world: Point,
+    start_offset: Point,
     start_angle: f64,
     start_rotation: f64,
   },
@@ -383,9 +388,14 @@ impl DxfCanvasApp {
       if let Some(index) = rotate {
         self.begin_motion(index, history::Gesture::Drag);
         let item = &self.items[index];
-        let center = transform.world_to_screen(item.world_point(item.bounds.center()));
+        let center_local = item.canvas_bounds().center();
+        let center_world = item.world_point(center_local);
+        let center = transform.world_to_screen(center_world);
         self.interaction = Some(CanvasInteraction::RotateItem {
           index,
+          center_local,
+          center_world,
+          start_offset: item.offset,
           start_angle: pointer_angle(center, pointer),
           start_rotation: item.rotation.radians(),
         });
@@ -422,19 +432,25 @@ impl DxfCanvasApp {
     if (primary_down || primary_released)
       && let Some(CanvasInteraction::RotateItem {
         index,
+        center_local,
+        center_world,
+        start_offset,
         start_angle,
         start_rotation,
       }) = self.interaction
       && let (Some(item), Some(pointer)) = (self.items.get_mut(index), pointer)
     {
-      let center = transform.world_to_screen(item.world_point(item.bounds.center()));
+      let center = transform.world_to_screen(center_world);
       if center.distance(pointer) > 3.0 {
+        // Каждый кадр считаем от начала жеста, чтобы не накапливать погрешность.
+        item.offset = start_offset;
         item.rotation = crate::geometry::Rotation::new(rotation_angle(
           start_rotation,
           start_angle,
           pointer_angle(center, pointer),
           shift,
         ));
+        item.restore_anchor(center_local, center_world);
         item_changed = true;
       }
     }
@@ -1037,7 +1053,8 @@ fn selection_handles(item: &DrawingItem, transform: ViewTransform) -> [(ResizeCo
 }
 
 fn rotation_handle(item: &DrawingItem, transform: ViewTransform) -> (Pos2, Pos2) {
-  let edge = Point::new(item.canvas_bounds().max.x, item.bounds.center().y);
+  let bounds = item.canvas_bounds();
+  let edge = Point::new(bounds.max.x, bounds.center().y);
   let axis = item.rotation.apply(Point::new(1.0, 0.0));
   let direction = egui::vec2(axis.x as f32, -axis.y as f32);
   let anchor = transform.world_to_screen(item.world_point(edge)) + direction * 5.0;
@@ -1067,8 +1084,9 @@ fn resize_cursor(item: &DrawingItem, corner: ResizeCorner) -> egui::CursorIcon {
   if item.rotation.radians().abs() < 1.0e-9 {
     return corner.cursor();
   }
-  let local = corner.opposite_local(item.bounds);
-  let center = item.bounds.center();
+  let bounds = item.canvas_bounds();
+  let local = corner.opposite_local(bounds);
+  let center = bounds.center();
   let vector = item
     .rotation
     .apply(Point::new(local.x - center.x, local.y - center.y));
