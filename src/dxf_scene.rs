@@ -797,7 +797,7 @@ impl Builder<'_> {
       _ => {
         let start = self.geometry.len();
         let before_unsupported = self.unsupported;
-        append_entity(
+        let ellipses = append_entity(
           entity,
           transform,
           self.units,
@@ -813,10 +813,9 @@ impl Builder<'_> {
           .draw_steps
           .extend((start..self.geometry.len()).map(DrawStep::Primitive));
         if diagnostic
-          && let Some(source) = self
-            .geometry
-            .get(start)
-            .and_then(|primitive| crate::dxf_import::source_curve(entity, transform, primitive))
+          && let Some(source) = self.geometry.get(start).and_then(|primitive| {
+            crate::dxf_import::source_curve(entity, transform, primitive, ellipses)
+          })
         {
           self.appearance.source_curves.insert(start, source);
         }
