@@ -86,6 +86,44 @@ impl SpatialIndex {
     result
   }
 
+  /// Для подсветки достаточно одного представителя, когда вся ветка помещается
+  /// в один экранный маркер. В отличие от query не собираем полный список.
+  pub fn visit_markers(
+    &self,
+    bounds: Bounds,
+    span: f64,
+    mut visit: impl FnMut(usize, Bounds) -> bool,
+  ) {
+    if !self.nodes.is_empty() && bounds.is_valid() {
+      self.visit_group(0, bounds, span, &mut visit);
+    }
+  }
+
+  fn visit_group(
+    &self,
+    node: usize,
+    bounds: Bounds,
+    span: f64,
+    visit: &mut impl FnMut(usize, Bounds) -> bool,
+  ) -> bool {
+    let node = &self.nodes[node];
+    if !intersects(bounds, node.bounds) {
+      return true;
+    }
+    if node.bounds.width().max(node.bounds.height()) <= span && contains(bounds, node.bounds) {
+      let entry = &self.entries[node.range.start];
+      return visit(entry.index, entry.bounds);
+    }
+    if let Some([left, right]) = node.children {
+      return self.visit_group(left, bounds, span, visit)
+        && self.visit_group(right, bounds, span, visit);
+    }
+    self.entries[node.range.clone()]
+      .iter()
+      .filter(|entry| intersects(entry.bounds, bounds))
+      .all(|entry| visit(entry.index, entry.bounds))
+  }
+
   fn visit(&self, id: usize, bounds: Bounds, result: &mut Vec<usize>) {
     let node = &self.nodes[id];
     if !intersects(node.bounds, bounds) {
@@ -111,7 +149,7 @@ impl SpatialIndex {
   }
 }
 
-fn intersects(a: Bounds, b: Bounds) -> bool {
+pub(crate) fn intersects(a: Bounds, b: Bounds) -> bool {
   a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y
 }
 
@@ -166,5 +204,28 @@ mod tests {
         .query(neighborhood(point, 10.0))
         .is_empty()
     );
+  }
+
+  #[test]
+  fn dense_diagnostic_clusters_visit_only_visible_groups_and_stop_on_budget() {
+    let entries = (0..100_000).map(|i| {
+      let p = Point::new((i / 1000) as f64 * 10., 0.);
+      (i, neighborhood(p, 0.))
+    });
+    let index = SpatialIndex::new(100_000, entries);
+    let mut visits = 0;
+    index.visit_markers(neighborhood(Point::new(500., 0.), 1.), 1., |row, bounds| {
+      assert_eq!(row / 1000, 50);
+      assert_eq!(bounds.center(), Point::new(500., 0.));
+      visits += 1;
+      true
+    });
+    assert!((1..100).contains(&visits));
+    visits = 0;
+    index.visit_markers(neighborhood(Point::default(), 2000.), 1., |_, _| {
+      visits += 1;
+      visits < 5
+    });
+    assert_eq!(visits, 5);
   }
 }

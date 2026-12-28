@@ -646,3 +646,356 @@ fn hiding_or_refreshing_diagnostics_clears_selection_and_pending_focus() {
   assert!(state.selected.is_none());
   assert!(state.take_focus_request().is_none());
 }
+
+fn add_square(drawing: &mut Drawing, x: f64, y: f64, side: f64) {
+  let mut outline = LwPolyline {
+    vertices: [(x, y), (x + side, y), (x + side, y + side), (x, y + side)]
+      .into_iter()
+      .map(|(x, y)| dxf::LwPolylineVertex {
+        x,
+        y,
+        ..Default::default()
+      })
+      .collect(),
+    ..Default::default()
+  };
+  outline.set_is_closed(true);
+  drawing.add_entity(Entity::new(EntityType::LwPolyline(outline)));
+}
+
+#[test]
+fn touching_closed_holes_have_one_marker_at_the_common_vertex() {
+  let mut d = drawing();
+  add_square(&mut d, 0.0, 0.0, 100.0);
+  add_square(&mut d, 10.0, 10.0, 20.0);
+  add_square(&mut d, 30.0, 30.0, 20.0);
+  let item = imported(d);
+  let report = analyze(&item);
+  assert_eq!(report.count(IssueKind::Intersection), 1);
+  assert_eq!(report.findings.len(), 1);
+  let marker = &report.findings[0].marker;
+  assert!(matches!(marker, Marker::Point(p) if *p == Point::new(30.0, 30.0)));
+  assert_eq!(
+    marker.focus_bounds(&item).unwrap().center(),
+    item.world_point(Point::new(30.0, 30.0))
+  );
+}
+
+fn touching_holes(count: usize, separate_lines: bool, slit: bool) -> DrawingItem {
+  let mut d = drawing();
+  add_square(&mut d, 0., 0., 100.);
+  for i in 0..count {
+    let a = 10. + i as f64 * 20.;
+    let b = a + 20.;
+    if separate_lines {
+      // Порядок и направление концов не должны задавать обход контура.
+      line(&mut d, (a, a), (b, a));
+      line(&mut d, (a, b), (b, b));
+      line(&mut d, (b, b), (b, a));
+      line(&mut d, (a, b), (a, a));
+    } else {
+      add_square(&mut d, a, a, 20.);
+    }
+  }
+  if slit {
+    line(&mut d, (10., 10.), (9., 10.));
+  }
+  imported(d)
+}
+
+fn assert_touches(report: &crate::diagnostics::DiagnosticReport, positions: &[f64]) {
+  let mut markers: Vec<_> = report
+    .findings
+    .iter()
+    .filter_map(|f| {
+      if f.kind == IssueKind::Intersection
+        && let Marker::Point(p) = f.marker
+      {
+        Some(p)
+      } else {
+        None
+      }
+    })
+    .collect();
+  markers.sort_by(|a, b| a.x.total_cmp(&b.x));
+  assert_eq!(
+    markers,
+    positions
+      .iter()
+      .map(|&v| Point::new(v, v))
+      .collect::<Vec<_>>()
+  );
+}
+
+#[test]
+fn touching_holes_in_a_chain_keep_both_common_vertices() {
+  let report = analyze(&touching_holes(3, false, false));
+  assert_touches(&report, &[30., 50.]);
+  assert_eq!(report.findings.len(), 2);
+}
+
+#[test]
+fn touching_holes_stay_marked_when_a_slit_starts_at_another_corner() {
+  let report = analyze(&touching_holes(2, false, true));
+  assert_touches(&report, &[30.]);
+  assert_eq!(report.count(IssueKind::OpenContour), 1);
+}
+
+#[test]
+fn touching_holes_from_individual_lines_keep_contacts_with_other_branches() {
+  let report = analyze(&touching_holes(3, true, true));
+  assert_touches(&report, &[30., 50.]);
+  assert_eq!(report.count(IssueKind::OpenContour), 1);
+}
+
+#[test]
+fn touching_holes_in_a_small_area_use_the_whole_paths_outside_the_view() {
+  let item = touching_holes(3, true, true);
+  let area = crate::spatial::neighborhood(item.world_point(Point::new(30., 30.)), 1.);
+  let report = check_area(&item, area);
+  assert_touches(&report, &[30.]);
+  assert_eq!(report.findings.len(), 1);
+  assert_eq!(report.elevation.checked, 4);
+}
+
+#[test]
+fn hidden_edge_outside_the_area_does_not_close_a_path() {
+  let mut item = touching_holes(2, true, false);
+  let area = crate::spatial::neighborhood(item.world_point(Point::new(30., 30.)), 1.);
+  item.appearance.styles[1].visible = false;
+  let report = check_area(&item, area);
+  assert_touches(&report, &[]);
+  assert_eq!(report.count(IssueKind::OpenContour), 0);
+  item.appearance.styles[1].visible = true;
+  assert_touches(&check_area(&item, area), &[30.]);
+}
+
+#[test]
+fn two_closed_paths_within_join_tolerance_do_not_touch_across_a_gap() {
+  let mut d = drawing();
+  add_square(&mut d, 10., 10., 20.);
+  add_square(&mut d, 30.005, 30., 20.);
+  let report = analyze(&imported(d));
+  assert_touches(&report, &[]);
+  assert_eq!(report.count(IssueKind::OpenContour), 0);
+}
+
+#[test]
+fn two_holes_with_a_shared_edge_have_one_duplicate_not_two_corner_contacts() {
+  let mut d = drawing();
+  add_square(&mut d, 0.0, 0.0, 100.0);
+  add_square(&mut d, 20.0, 20.0, 30.0);
+  add_square(&mut d, 50.0, 20.0, 30.0);
+  let item = imported(d);
+  let report = analyze(&item);
+  assert_eq!(report.count(IssueKind::Duplicate), 1);
+  assert_eq!(report.count(IssueKind::Intersection), 0);
+  let bounds = report.findings[0].marker.bounds(&item).unwrap();
+  assert_eq!(bounds.min, Point::new(50.0, 20.0));
+  assert_eq!(bounds.max, Point::new(50.0, 50.0));
+}
+
+#[test]
+fn slits_do_not_look_like_broken_closed_paths() {
+  let mut d = drawing();
+  add_square(&mut d, 0.0, 0.0, 100.0);
+  circle(&mut d, (50.0, 50.0), 5.0);
+  line(&mut d, (0.0, 45.0), (1.0, 45.0));
+  line(&mut d, (100.0, 45.0), (99.0, 45.0));
+  let report = analyze(&imported(d));
+  assert_eq!(report.count(IssueKind::ShortSegment), 0);
+  assert_eq!(report.count(IssueKind::Duplicate), 0);
+  assert_eq!(report.count(IssueKind::Intersection), 2);
+  assert_eq!(report.count(IssueKind::OpenContour), 2);
+}
+
+#[test]
+fn a_terminal_on_an_edge_keeps_an_exact_contact_and_the_other_open_ends() {
+  let mut d = drawing();
+  line(&mut d, (0., 0.), (100., 0.));
+  line(&mut d, (50., 0.), (50., 10.));
+  let item = imported(d);
+  let report = analyze(&item);
+  assert_eq!(report.count(IssueKind::Intersection), 1);
+  assert_eq!(report.count(IssueKind::OpenContour), 3);
+  let contact = Point::new(50., 0.);
+  let row = report.row(Some(IssueKind::Intersection), 0).unwrap();
+  let marker = &report.findings[row].marker;
+  assert!(matches!(marker, Marker::Point(p) if *p == contact));
+  assert_eq!(
+    marker.focus_bounds(&item).unwrap().center(),
+    item.world_point(contact)
+  );
+  assert!(
+    report
+      .findings
+      .iter()
+      .any(|f| f.kind == IssueKind::OpenContour
+        && matches!(f.marker, Marker::Point(p) if p == Point::new(50., 10.)))
+  );
+  assert!(!report.findings.iter().any(
+    |f| f.kind == IssueKind::OpenContour && matches!(f.marker, Marker::Point(p) if p == contact)
+  ));
+}
+
+#[test]
+fn incomplete_contacts_never_suppress_a_free_end_even_in_the_processed_part() {
+  let mut d = drawing();
+  line(&mut d, (0., 0.), (100., 0.));
+  line(&mut d, (50., 0.), (50., 10.));
+  for index in 0..150 {
+    let angle = std::f64::consts::PI * index as f64 / 150.;
+    let (sin, cos) = angle.sin_cos();
+    line(
+      &mut d,
+      (500. - 100. * cos, -100. * sin),
+      (500. + 100. * cos, 100. * sin),
+    );
+  }
+  let report = analyze(&imported(d));
+  assert!(report.limited && report.incomplete());
+  assert!(report.file_marker(IssueKind::IncompleteGeometry));
+  assert_eq!(report.count(IssueKind::OpenContour), 304);
+  for kind in [IssueKind::OpenContour, IssueKind::Intersection] {
+    assert!(report.findings.iter().any(|finding| finding.kind == kind
+      && matches!(finding.marker, Marker::Point(p) if p == Point::new(50., 0.))));
+  }
+}
+
+#[test]
+fn two_loops_of_individual_lines_touch_but_four_rays_do_not_form_loops() {
+  let mut d = drawing();
+  for sign in [-1., 1.] {
+    let x = sign * 5.;
+    line(&mut d, (0., 0.), (x, 0.));
+    line(&mut d, (x, 0.), (x, x));
+    line(&mut d, (x, x), (0., x));
+    line(&mut d, (0., x), (0., 0.));
+    line(&mut d, (50., 50.), (50. + x, 50.));
+    line(&mut d, (50., 50.), (50., 50. + x));
+  }
+  let report = analyze(&imported(d));
+  assert_eq!(report.count(IssueKind::Intersection), 1);
+  assert_eq!(report.count(IssueKind::OpenContour), 4);
+  assert!(
+    report
+      .findings
+      .iter()
+      .any(|f| f.kind == IssueKind::Intersection
+        && matches!(f.marker, Marker::Point(p) if p == Point::default()))
+  );
+}
+
+#[test]
+fn filtered_groups_match_every_original_row_and_wrap_with_skipped_files() {
+  use crate::diagnostics::{DiagnosticReport, DiagnosticSelection};
+  let mut state = DiagnosticsState::default();
+  let items = [problem_areas(), problem_areas(), problem_areas()];
+  state.toggle(&items);
+  state.reports[1] = DiagnosticReport::skipped();
+  for filter in [None].into_iter().chain(IssueKind::ALL.map(Some)) {
+    state.set_filter(filter);
+    state.clear_selection();
+    let mut expected = Vec::new();
+    for (item, report) in state.reports.iter().enumerate() {
+      let mut row = 0;
+      for (finding, message) in report.findings.iter().enumerate() {
+        if filter.is_none_or(|kind| message.kind == kind) {
+          expected.push(DiagnosticSelection { item, finding });
+          assert_eq!(report.row(filter, row), Some(finding));
+          assert_eq!(report.position(filter, finding), Some(row));
+          row += 1;
+        }
+      }
+      assert_eq!(report.filtered_count(filter), row);
+      assert_eq!(report.row(filter, row), None);
+    }
+    assert_eq!(state.navigation_position(), (0, expected.len()));
+    for (i, selection) in expected.iter().enumerate() {
+      assert!(state.navigate(true));
+      assert_eq!(state.selected, Some(*selection));
+      assert_eq!(state.navigation_position(), (i + 1, expected.len()));
+      assert_eq!(state.take_focus_request(), Some(*selection));
+    }
+    assert_eq!(state.navigate(true), !expected.is_empty());
+    assert_eq!(state.selected, expected.first().copied());
+    assert_eq!(state.navigate(false), !expected.is_empty());
+    assert_eq!(state.selected, expected.last().copied());
+  }
+}
+
+fn check_area(
+  item: &DrawingItem,
+  area: crate::geometry::Bounds,
+) -> crate::diagnostics::DiagnosticReport {
+  use crate::{checking::CheckJob, diagnostics::CheckOptions};
+  let mut job = CheckJob::default();
+  job.request_for(
+    CheckOptions {
+      area: Some(area),
+      ..Default::default()
+    },
+    [0],
+  );
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+  let context = eframe::egui::Context::default();
+  loop {
+    if let Some(result) = job.poll(&context, std::slice::from_ref(item)) {
+      return result.unwrap().remove(0);
+    }
+    assert!(std::time::Instant::now() < deadline);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+  }
+}
+
+#[test]
+fn area_checks_whole_curves_and_does_not_invent_free_ends_at_the_border() {
+  let mut d = drawing();
+  line(&mut d, (-100., 0.), (100., 0.));
+  line(&mut d, (0., -100.), (0., 100.));
+  line(&mut d, (50., 30.), (55., 30.));
+  // Габариты двух совпадающих наклонных отрезков пересекают область, сами отрезки нет.
+  for _ in 0..2 {
+    line(&mut d, (-15., 100.), (100., -15.));
+  }
+  let mut item = imported(d);
+  item.scale = 2.;
+  item.rotation = crate::geometry::Rotation::new(0.2);
+  item.offset = Point::new(50., -130.);
+  let center = item.world_point(Point::default());
+  let area = crate::spatial::neighborhood(center, 10.);
+  let report = check_area(&item, area);
+  assert_eq!(report.elevation.checked, 2);
+  assert_eq!(report.findings.len(), 1);
+  assert_eq!(report.count(IssueKind::Intersection), 1);
+  let marker = &report.findings[0].marker;
+  assert_eq!(marker.focus_bounds(&item).unwrap().center(), center);
+  assert_eq!(analyze(&item).count(IssueKind::Duplicate), 1);
+  assert!(
+    check_area(
+      &item,
+      crate::spatial::neighborhood(Point::new(5000., 0.), 5.)
+    )
+    .skipped
+  );
+}
+
+#[test]
+fn area_keeps_a_joint_just_outside_the_selection_and_does_not_cut_a_circle() {
+  let mut d = drawing();
+  line(&mut d, (-10., 0.), (0., 0.));
+  line(&mut d, (0.005, 0.), (10., 0.));
+  circle(&mut d, (-1., -5.), 5.);
+  let item = imported(d);
+  let report = check_area(
+    &item,
+    crate::geometry::Bounds {
+      min: Point::new(-2., -1.),
+      max: Point::new(0., 1.),
+    },
+  );
+  assert_eq!(report.count(IssueKind::OpenContour), 0);
+  assert_eq!(report.count(IssueKind::Intersection), 1);
+  assert_eq!(report.count(IssueKind::ShortSegment), 0);
+  assert_eq!(report.elevation.checked, 2);
+}
