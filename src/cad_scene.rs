@@ -331,7 +331,18 @@ impl DrawingItem {
   // остаются исходными, меняется только видимая рамка на холсте.
   pub fn update_layer_bounds(&mut self) {
     let appearance = &self.appearance;
-    if appearance.layer_isolation.is_none() && appearance.layers.iter().all(|layer| layer.visible) {
+    let fills = appearance
+      .fills
+      .iter()
+      .chain(&appearance.masks)
+      .chain(appearance.pattern_hatches.iter().map(|h| &h.overview));
+    // Объект и родительская вставка могут быть скрыты кодом 60 даже на включённом слое.
+    if appearance.layer_isolation.is_none()
+      && appearance.layers.iter().all(|layer| layer.visible)
+      && appearance.styles.iter().all(|style| style.visible)
+      && appearance.texts.iter().all(|text| text.style.visible)
+      && fills.clone().all(|fill| fill.style.visible)
+    {
       self.appearance.layer_bounds = None;
       return;
     }
@@ -355,12 +366,7 @@ impl DrawingItem {
         bounds.include_bounds(text.bounds);
       }
     }
-    for fill in appearance
-      .fills
-      .iter()
-      .chain(&appearance.masks)
-      .chain(appearance.pattern_hatches.iter().map(|h| &h.overview))
-    {
+    for fill in fills {
       if appearance.style_on_visible_layers(&fill.style) {
         bounds.include_bounds(fill.bounds);
       }

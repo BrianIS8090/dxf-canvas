@@ -331,10 +331,16 @@ pub(super) fn show(
       .trim_end_matches(".0")
       .replace('.', ",")
   ));
+  let appearance = &item.appearance;
+  // Обзорная заливка плотной штриховки принадлежит ей и отдельно не учитывается.
+  let elements = item.primitives.len()
+    + appearance.texts.len()
+    + appearance.fills.len()
+    + appearance.masks.len()
+    + appearance.pattern_hatches.len();
   ui.small(format!(
-    "Элементов {} · Слоёв {}",
-    item.primitives.len() + item.appearance.texts.len() + item.appearance.fills.len(),
-    item.appearance.layers.len()
+    "Элементов {elements} · Слоёв {}",
+    appearance.layers.len()
   ));
   if !item.units.is_known() {
     ui.colored_label(

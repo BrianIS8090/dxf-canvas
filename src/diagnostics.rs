@@ -108,7 +108,10 @@ impl Marker {
       Self::Span(shape) => Some(shape.bounds()),
       Self::Point(point) => Bounds::from_points([*point]),
       Self::Primitive(index) => item.primitives.get(*index)?.bounds(),
-      Self::File => item.bounds.is_valid().then_some(item.bounds),
+      Self::File => {
+        let bounds = item.canvas_bounds();
+        (item.is_visible() && bounds.is_valid()).then_some(bounds)
+      }
       Self::Contour(indices) => {
         let mut bounds = Bounds::empty();
         for index in indices {

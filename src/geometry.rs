@@ -301,19 +301,18 @@ impl DrawingItem {
     );
   }
 
-  pub fn scaled_bounds(&self) -> Bounds {
-    // Габарит учитывает поворот, но не перенос: используется при автоматической раскладке.
-    Bounds::from_points(
-      self
-        .bounds
-        .corners()
-        .map(|point| self.transformed_point(point)),
-    )
-    .unwrap_or(self.bounds)
+  fn transformed_bounds(&self, bounds: Bounds) -> Bounds {
+    Bounds::from_points(bounds.corners().map(|point| self.transformed_point(point)))
+      .unwrap_or(bounds)
+  }
+
+  pub fn layout_bounds(&self) -> Bounds {
+    // Поворачиваем видимую рамку вокруг прежней опоры модели. Старый перенос не участвует.
+    self.transformed_bounds(self.canvas_bounds())
   }
 
   pub fn placed_bounds(&self) -> Bounds {
-    self.scaled_bounds().translated(self.offset)
+    self.transformed_bounds(self.bounds).translated(self.offset)
   }
 
   pub fn world_point(&self, point: Point) -> Point {

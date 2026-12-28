@@ -589,8 +589,11 @@ pub fn paint_report(
       continue;
     }
     if report.file_marker(kind) {
-      let rect = transformed_marker_rect(item, transform, item.bounds)
-        .expand(4.0 + frame_index as f32 * 4.0);
+      let Some(bounds) = Marker::File.bounds(item) else {
+        continue;
+      };
+      let rect =
+        transformed_marker_rect(item, transform, bounds).expand(4.0 + frame_index as f32 * 4.0);
       if rect.is_finite() && rect.intersects(clip) {
         painter.rect_stroke(
           rect,

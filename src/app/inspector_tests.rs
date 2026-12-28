@@ -57,6 +57,64 @@ fn region(app: &mut DxfCanvasApp, x: f64) {
 }
 
 #[test]
+fn visible_layout_file_list_restores_all_hidden_layers_with_other_files_present() {
+  let mut app = example();
+  let context = egui::Context::default();
+  configure_fonts_and_style(&context);
+  app.items[0].offset = Point::new(93.0, -1.25);
+  let offset = app.items[0].offset;
+  app.change_layers(0, crate::cad_render::LayerChange::All(false));
+  assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [1]);
+  app.selected_item = Some(1);
+  tests::click_in(&mut app, &context, LOW, "Открыть слои", true);
+  assert!(app.workspace.tab == InspectorTab::Layers);
+  assert_eq!(app.workspace.layer_owner, Some(0));
+  tests::click_in(&mut app, &context, LOW, "Все", true);
+  assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [0, 1]);
+  assert_eq!(app.selected_item, Some(0));
+  assert_eq!(app.items[0].offset, offset);
+}
+
+#[test]
+fn visible_layout_properties_count_masks_and_dense_hatches_once_per_space() {
+  let mask = "0\nWIPEOUT\n8\nAUX\n13\n1\n23\n1\n70\n1\n280\n0\n";
+  let dense = concat!(
+    "0\nHATCH\n8\nHATCH\n67\n1\n410\nШтриховка\n70\n0\n91\n1\n92\n2\n72\n0\n73\n1\n93\n4\n",
+    "10\n0\n20\n0\n10\n100\n20\n0\n10\n100\n20\n10000\n10\n0\n20\n10000\n97\n0\n",
+    "75\n0\n78\n1\n53\n0\n43\n0\n44\n0\n45\n0\n46\n0.01\n79\n0\n",
+  );
+  let mixed = concat!(
+    "0\nLINE\n8\nCUT\n10\n0\n20\n0\n11\n10\n21\n100\n",
+    "0\nTEXT\n8\nAUX\n10\n2\n20\n2\n40\n1\n1\nAUX\n",
+    "0\nHATCH\n8\nHATCH\n70\n1\n91\n1\n92\n2\n72\n0\n73\n1\n93\n3\n10\n0\n20\n0\n10\n10\n20\n0\n10\n0\n20\n10\n97\n0\n75\n0\n76\n1\n98\n0\n"
+  );
+  let context = egui::Context::default();
+  configure_fonts_and_style(&context);
+  let mut app = plate(4, &format!("{mask}{mixed}{dense}"));
+  app.workspace.properties_open = true;
+  for (space, expected) in [(1, 1), (0, 4)] {
+    app.switch_space(0, space).unwrap();
+    let appearance = &app.items[0].appearance;
+    assert_eq!(appearance.pattern_hatches.len(), space);
+    assert_eq!(appearance.masks.len(), 1 - space);
+    assert_eq!(appearance.draw_steps.len(), expected);
+    assert_eq!(
+      appearance
+        .layers
+        .iter()
+        .map(|layer| layer.count)
+        .sum::<usize>(),
+      expected
+    );
+    let props = screen(&mut app, &context).join("\n");
+    assert!(
+      props.contains(&format!("Элементов {expected} ·")),
+      "{props}"
+    );
+  }
+}
+
+#[test]
 fn inspector_undo_space_restores_distant_model_view_and_prevents_empty_session() {
   let mut app = plate(
     4,

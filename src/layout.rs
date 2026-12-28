@@ -3,11 +3,14 @@ use crate::geometry::{Bounds, DrawingItem, Point};
 const MIN_DIMENSION: f64 = 1.0;
 
 pub fn place_new_item(item: &mut DrawingItem, existing: &[DrawingItem]) {
-  let mut occupied = Bounds::empty();
-  for other in existing {
-    occupied.include_bounds(other.placed_bounds());
+  if !item.is_visible() {
+    return;
   }
-  let bounds = item.scaled_bounds();
+  let mut occupied = Bounds::empty();
+  for other in existing.iter().filter(|other| other.is_visible()) {
+    occupied.include_bounds(other.world_bounds(other.canvas_bounds()));
+  }
+  let bounds = item.layout_bounds();
   let (left, top) = if occupied.is_valid() {
     let gap = (bounds.width().max(bounds.height()) * 0.08).clamp(8.0, 180.0);
     // Новая деталь располагается за правой границей остальных, не меняя их положение.
@@ -21,6 +24,7 @@ pub fn place_new_item(item: &mut DrawingItem, existing: &[DrawingItem]) {
 #[derive(Clone, Copy, Debug)]
 struct PackedRect {
   index: usize,
+  top_left: Point,
   width: f64,
   height: f64,
 }
@@ -52,7 +56,7 @@ pub fn arrange(items: &mut [DrawingItem], viewport_aspect: f64) -> Option<Bounds
     .iter()
     .filter(|item| item.is_visible())
     .map(|item| {
-      let bounds = item.scaled_bounds();
+      let bounds = item.layout_bounds();
       bounds.width().max(bounds.height())
     })
     .filter(|value| value.is_finite() && *value > 0.0)
@@ -66,9 +70,10 @@ pub fn arrange(items: &mut [DrawingItem], viewport_aspect: f64) -> Option<Bounds
     .enumerate()
     .filter(|(_, item)| item.is_visible())
     .map(|(index, item)| {
-      let bounds = item.scaled_bounds();
+      let bounds = item.layout_bounds();
       PackedRect {
         index,
+        top_left: Point::new(bounds.min.x, bounds.max.y),
         width: bounds.width().max(MIN_DIMENSION),
         height: bounds.height().max(MIN_DIMENSION) + label_band,
       }
@@ -142,11 +147,7 @@ pub fn arrange(items: &mut [DrawingItem], viewport_aspect: f64) -> Option<Bounds
 
     let (_, x, y) = best.unwrap_or((0.0, 0.0, occupied.last().map_or(0.0, |r| r.max_y + gap)));
     let item = &mut items[rect.index];
-    let scaled_bounds = item.scaled_bounds();
-    item.offset = Point::new(
-      x - scaled_bounds.min.x,
-      -(y + label_band) - scaled_bounds.max.y,
-    );
+    item.offset = Point::new(x - rect.top_left.x, -(y + label_band) - rect.top_left.y);
     occupied.push(OccupiedRect {
       min_x: x,
       min_y: y,

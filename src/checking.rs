@@ -147,9 +147,9 @@ impl CheckJob {
         let selected = item.is_visible()
           && options.file.is_none_or(|i| i == index)
           && self.visible.as_ref().is_none_or(|set| set.contains(&index))
-          && options
-            .area
-            .is_none_or(|area| crate::spatial::intersects(area, item.placed_bounds()));
+          && options.area.is_none_or(|area| {
+            crate::spatial::intersects(area, item.world_bounds(item.canvas_bounds()))
+          });
         selected.then(|| snapshot(item))
       })
       .collect();
@@ -225,6 +225,7 @@ fn snapshot(item: &DrawingItem) -> DrawingItem {
       elevations: item.appearance.elevations.clone(),
       layers: item.appearance.layers.clone(),
       layer_isolation: item.appearance.layer_isolation.clone(),
+      layer_bounds: item.appearance.layer_bounds,
       styles: item.appearance.styles.clone(),
       ..Default::default()
     },
