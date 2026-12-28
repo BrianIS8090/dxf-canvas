@@ -180,6 +180,7 @@ pub fn extract_spaces(drawing: &Drawing, raw: &RawDxf) -> Vec<(String, SpaceCont
     let contents = draw_order(raw, roots.remove(&index).unwrap_or_default());
     let mut builder = Builder {
       drawing,
+      units: crate::geometry::LengthUnit::from_dxf_code(drawing.header.default_drawing_units as i16),
       raw,
       geometry: Vec::new(),
       appearance: Appearance::default(),
@@ -188,7 +189,6 @@ pub fn extract_spaces(drawing: &Drawing, raw: &RawDxf) -> Vec<(String, SpaceCont
       layers: &layers,
       blocks: &blocks,
       unsupported_types: Default::default(),
-      elevation_transform: Transform3::IDENTITY,
       block_path: String::new(),
       remaining_hatch_segments: DRAWING_HATCH_SEGMENT_LIMIT,
     };
@@ -203,7 +203,7 @@ pub fn extract_spaces(drawing: &Drawing, raw: &RawDxf) -> Vec<(String, SpaceCont
     if raw.binary {
       builder.appearance.warnings.push("Бинарный DXF. Дополнительные объекты HATCH и ARC_DIMENSION и часть свойств слоёв не прочитаны. Для полного отображения сохраните ASCII DXF.".to_owned());
     }
-    builder.contents(&contents, Transform2::IDENTITY, None, 0, true);
+    builder.contents(&contents, Transform3::IDENTITY, None, 0, true);
     for (kind, count) in &builder.unsupported_types {
       builder.appearance.warnings.push(format!("Не отображается {kind}. Пропущено объектов: {count}."));
     }
@@ -326,9 +326,9 @@ fn finish(mut builder: Builder<'_>) -> SpaceContent {
 
 struct Builder<'a> {
   remaining_hatch_segments: usize,
-  elevation_transform: Transform3,
   block_path: String,
   drawing: &'a Drawing,
+  units: crate::geometry::LengthUnit,
   raw: &'a RawDxf,
   blocks: &'a HashMap<String, Block<'a>>,
   layers: &'a HashMap<String, &'a dxf::tables::Layer>,
@@ -343,7 +343,7 @@ impl Builder<'_> {
   fn contents(
     &mut self,
     contents: &[Source<'_>],
-    transform: Transform2,
+    transform: Transform3,
     parent: Option<&EntityStyle>,
     depth: usize,
     diagnostic: bool,
@@ -495,7 +495,7 @@ impl Builder<'_> {
     &mut self,
     entity: &Entity,
     metadata: Option<&Record>,
-    transform: Transform2,
+    transform: Transform3,
     parent: Option<&EntityStyle>,
     depth: usize,
     diagnostic: bool,
@@ -524,33 +524,8 @@ impl Builder<'_> {
           }
           for row in 0..rows {
             for column in 0..columns {
-              let shift = Transform2::insert(
-                Point::new(insert.location.x, insert.location.y),
-                Point::default(),
-                1.0,
-                1.0,
-                insert.rotation,
-              )
-              .apply(Point::new(
-                column as f64 * insert.column_spacing,
-                row as f64 * insert.row_spacing,
-              ));
-              let local = Transform2::insert(
-                shift,
-                Point::new(block.base_point.x, block.base_point.y),
-                insert.x_scale_factor,
-                insert.y_scale_factor,
-                insert.rotation,
-              );
-              let combined = transform
-                .then(Transform2::ocs(
-                  &insert.extrusion_direction,
-                  insert.location.z,
-                ))
-                .then(local);
-              let previous_transform = self.elevation_transform;
-              self.elevation_transform =
-                previous_transform.then(Transform3::insert(insert, &block.base_point, row, column));
+              let combined =
+                transform.then(Transform3::insert(insert, &block.base_point, row, column));
               let previous_path = self.block_path.clone();
               self.block_path = format!(
                 "{previous_path}/{}#{:X}[{},{}]",
@@ -566,7 +541,6 @@ impl Builder<'_> {
                 depth + 1,
                 diagnostic,
               );
-              self.elevation_transform = previous_transform;
               self.block_path = previous_path;
             }
           }
@@ -625,7 +599,7 @@ impl Builder<'_> {
           text.line_spacing_factor as f32,
           &text.text_style_name,
           text.text_style_name.starts_with("DWG_PROXY_BASELINE_"),
-          transform,
+          transform.plane(text.insertion_point.z),
           style,
         );
       }
@@ -659,7 +633,7 @@ impl Builder<'_> {
           1.0,
           &text.text_style_name,
           vertical == 0 && horizontal != 4,
-          transform.then(Transform2::ocs(&text.normal, text.location.z)),
+          transform.in_ocs(&text.normal).plane(location.z),
           style,
         );
       }
@@ -676,7 +650,7 @@ impl Builder<'_> {
             1.0,
             &text.text_style_name,
             true,
-            transform.then(Transform2::ocs(&text.normal, text.location.z)),
+            transform.in_ocs(&text.normal).plane(text.location.z),
             style,
           );
         }
@@ -694,7 +668,7 @@ impl Builder<'_> {
             1.0,
             &text.text_style_name,
             true,
-            transform.then(Transform2::ocs(&text.normal, text.location.z)),
+            transform.in_ocs(&text.normal).plane(text.location.z),
             style,
           );
         }
@@ -720,7 +694,7 @@ impl Builder<'_> {
         let points: Vec<_> = leader
           .vertices
           .iter()
-          .map(|point| transform.apply(Point::new(point.x, point.y)))
+          .map(|point| transform.xy(point))
           .collect();
         if points.len() >= 2 {
           if leader.use_arrowheads {
@@ -760,28 +734,26 @@ impl Builder<'_> {
         self.mask(mask, metadata, transform, style);
       }
       EntityType::Solid(solid) => {
-        let combined = transform.then(Transform2::ocs(
-          &solid.extrusion_direction,
-          solid.first_corner.z,
-        ));
+        let combined = transform.in_ocs(&solid.extrusion_direction);
         let vertices = [
           &solid.first_corner,
           &solid.second_corner,
           &solid.fourth_corner,
           &solid.third_corner,
         ]
-        .map(|p| combined.apply(Point::new(p.x, p.y)))
+        .map(|p| combined.xy(p))
         .to_vec();
         self.fill(vertices, vec![0, 1, 2, 0, 2, 3], style);
       }
       EntityType::Trace(trace) => {
+        let combined = transform.in_ocs(&trace.extrusion_direction);
         let vertices = [
           &trace.first_corner,
           &trace.second_corner,
           &trace.fourth_corner,
           &trace.third_corner,
         ]
-        .map(|p| transform.apply(Point::new(p.x, p.y)))
+        .map(|p| combined.xy(p))
         .to_vec();
         self.fill(vertices, vec![0, 1, 2, 0, 2, 3], style);
       }
@@ -789,10 +761,9 @@ impl Builder<'_> {
         let start = self.geometry.len();
         let before_unsupported = self.unsupported;
         append_entity(
-          self.drawing,
           entity,
           transform,
-          depth,
+          self.units,
           &mut self.geometry,
           &mut self.unsupported,
         );
@@ -825,7 +796,7 @@ impl Builder<'_> {
     if diagnostic && let Some(kind) = crate::elevation::entity_name(entity) {
       self.record_elevation(
         format!("{kind} #{:X}{}", entity.common.handle.0, self.block_path),
-        crate::elevation::entity_range(entity, self.elevation_transform),
+        crate::elevation::entity_range(entity, transform),
         elevation_style,
         starts,
       );
@@ -878,7 +849,7 @@ impl Builder<'_> {
   fn block(
     &mut self,
     name: &str,
-    transform: Transform2,
+    transform: Transform3,
     style: &EntityStyle,
     depth: usize,
     diagnostic: bool,
@@ -893,7 +864,7 @@ impl Builder<'_> {
   fn dimension(
     &mut self,
     dimension: &dxf::entities::DimensionBase,
-    transform: Transform2,
+    transform: Transform3,
     style: &EntityStyle,
     depth: usize,
   ) {
@@ -1001,13 +972,13 @@ impl Builder<'_> {
     &mut self,
     mask: &dxf::entities::Wipeout,
     raw: Option<&Record>,
-    _transform: Transform2,
+    transform: Transform3,
     style: EntityStyle,
   ) {
     if mask.display_options_flags & 1 == 0 {
       return;
     }
-    let result = decode_mask(mask, raw, self.elevation_transform);
+    let result = decode_mask(mask, raw, transform);
     match result {
       Ok((vertices, indices)) => {
         if let Some(bounds) = Bounds::from_points(vertices.iter().copied()) {
@@ -1045,7 +1016,7 @@ impl Builder<'_> {
   fn extra(
     &mut self,
     record: &Record,
-    transform: Transform2,
+    transform: Transform3,
     parent: Option<&EntityStyle>,
     depth: usize,
     diagnostic: bool,
@@ -1085,32 +1056,23 @@ impl Builder<'_> {
           self.appearance.pattern_hatches.len(),
         );
         let elevation_style = style.clone();
-        let elevation_transform =
-          self
-            .elevation_transform
-            .then(Transform3::ocs(&dxf::Vector::new(
-              record.number(210, 0.0),
-              record.number(220, 0.0),
-              record.number(230, 1.0),
-            )));
+        let elevation_transform = transform.in_ocs(&dxf::Vector::new(
+          record.number(210, 0.0),
+          record.number(220, 0.0),
+          record.number(230, 1.0),
+        ));
+        let height = record.number(30, 0.0);
         let mut elevation = ZRange::values(
           hatch
             .loops
             .iter()
             .flatten()
-            .map(|p| elevation_transform.z(&dxf::Point::new(p.x, p.y, record.number(30, 0.0)))),
+            .map(|p| elevation_transform.z(&dxf::Point::new(p.x, p.y, height))),
         );
         if let Some(range) = &mut elevation {
           range.approximate = range.max - range.min > 1e-9;
         }
-        let combined = transform.then(Transform2::ocs(
-          &dxf::Vector::new(
-            record.number(210, 0.0),
-            record.number(220, 0.0),
-            record.number(230, 1.0),
-          ),
-          record.number(30, 0.0),
-        ));
+        let combined = elevation_transform.plane(height);
         if hatch.solid {
           match hatch.triangulate() {
             Ok((points, indices)) => self.fill(

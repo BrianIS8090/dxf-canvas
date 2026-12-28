@@ -6,12 +6,12 @@ use dxf::{
 };
 use thiserror::Error;
 
+use crate::elevation::{Transform3, ellipse_minor_axis, positive_sweep};
 use crate::geometry::{
   Bounds, DrawingItem, LengthUnit, MeasureCurve, Point, Primitive, RoundCurve,
 };
 
 const CURVE_SEGMENTS: usize = 72;
-const MAX_RECURSION_DEPTH: usize = 12;
 
 #[derive(Debug, Error)]
 pub enum ImportError {
@@ -78,38 +78,14 @@ impl Transform2 {
       .then_some(result)
   }
 
-  pub(crate) fn then(self, child: Self) -> Self {
+  pub(crate) fn from_axes(x: Point, y: Point, origin: Point) -> Self {
     Self {
-      a: self.a * child.a + self.c * child.b,
-      b: self.b * child.a + self.d * child.b,
-      c: self.a * child.c + self.c * child.d,
-      d: self.b * child.c + self.d * child.d,
-      tx: self.a * child.tx + self.c * child.ty + self.tx,
-      ty: self.b * child.tx + self.d * child.ty + self.ty,
-    }
-  }
-
-  pub(crate) fn ocs(normal: &dxf::Vector, elevation: f64) -> Self {
-    let length = normal.x.hypot(normal.y).hypot(normal.z);
-    if !length.is_finite() || length < 1.0e-12 {
-      return Self::IDENTITY;
-    }
-    let (nx, ny, nz) = (normal.x / length, normal.y / length, normal.z / length);
-    // Оси OCS строятся по алгоритму произвольной оси DXF, включая нормаль -Z.
-    let (ax, ay, az) = if nx.abs() < 1.0 / 64.0 && ny.abs() < 1.0 / 64.0 {
-      (nz, 0.0, -nx)
-    } else {
-      (-ny, nx, 0.0)
-    };
-    let axis_length = ax.hypot(ay).hypot(az);
-    let (ax, ay, az) = (ax / axis_length, ay / axis_length, az / axis_length);
-    Self {
-      a: ax,
-      b: ay,
-      c: ny * az - nz * ay,
-      d: nz * ax - nx * az,
-      tx: nx * elevation,
-      ty: ny * elevation,
+      a: x.x,
+      b: x.y,
+      c: y.x,
+      d: y.y,
+      tx: origin.x,
+      ty: origin.y,
     }
   }
 
@@ -129,29 +105,6 @@ impl Transform2 {
       sweep: curve.sweep * (self.a * self.d - self.b * self.c).signum(),
       approximate: curve.approximate,
     })
-  }
-
-  pub(crate) fn insert(
-    location: Point,
-    base: Point,
-    scale_x: f64,
-    scale_y: f64,
-    rotation_degrees: f64,
-  ) -> Self {
-    let angle = rotation_degrees.to_radians();
-    let (sin, cos) = angle.sin_cos();
-    let a = cos * scale_x;
-    let b = sin * scale_x;
-    let c = -sin * scale_y;
-    let d = cos * scale_y;
-    Self {
-      a,
-      b,
-      c,
-      d,
-      tx: location.x - a * base.x - c * base.y,
-      ty: location.y - b * base.x - d * base.y,
-    }
   }
 }
 
@@ -241,7 +194,7 @@ fn extract_primitives(drawing: &Drawing) -> (Vec<Primitive>, usize) {
 
 pub(crate) fn source_curve(
   entity: &Entity,
-  transform: Transform2,
+  transform: Transform3,
   primitive: &Primitive,
 ) -> Option<crate::cad_scene::SourceCurve> {
   use crate::cad_scene::{SourceCurve, SourceNodeKind as Kind};
@@ -296,25 +249,13 @@ pub(crate) fn source_curve(
         .iter()
         .map(|v| (point(v.x, v.y), v.bulge))
         .collect::<Vec<_>>(),
-      transform.then(Transform2::ocs(
-        &poly.extrusion_direction,
-        entity.common.elevation,
-      )),
+      transform
+        .in_ocs(&poly.extrusion_direction)
+        .plane(entity.common.elevation),
     ),
     EntityType::Polyline(poly) => {
-      let combined = if poly.flags & (8 | 16 | 64) == 0 {
-        transform.then(Transform2::ocs(&poly.normal, poly.location.z))
-      } else {
-        transform
-      };
-      polyline(
-        "Полилиния",
-        &poly
-          .vertices()
-          .map(|v| (point(v.location.x, v.location.y), v.bulge))
-          .collect::<Vec<_>>(),
-        combined,
-      );
+      let (vertices, combined) = polyline_vertices(poly, transform);
+      polyline("Полилиния", &vertices, combined);
     }
     EntityType::Arc(arc) => {
       source.kind = "Дуга";
@@ -322,12 +263,7 @@ pub(crate) fn source_curve(
       source.nodes.extend([
         (start, Kind::Vertex),
         (end, Kind::Vertex),
-        (
-          transform
-            .then(Transform2::ocs(&arc.normal, arc.center.z))
-            .apply(point(arc.center.x, arc.center.y)),
-          Kind::Center,
-        ),
+        (transform.in_ocs(&arc.normal).xy(&arc.center), Kind::Center),
       ]);
       // Начало и конец открытой дуги не становятся стыком из-за одного лишь малого радиуса.
       if !closed {
@@ -339,9 +275,7 @@ pub(crate) fn source_curve(
       source.arc_path = true;
       source.ends = None;
       source.nodes.push((
-        transform
-          .then(Transform2::ocs(&circle.normal, circle.center.z))
-          .apply(point(circle.center.x, circle.center.y)),
+        transform.in_ocs(&circle.normal).xy(&circle.center),
         Kind::Center,
       ));
     }
@@ -351,10 +285,7 @@ pub(crate) fn source_curve(
       source.nodes.extend([
         (start, Kind::Vertex),
         (end, Kind::Vertex),
-        (
-          transform.apply(point(ellipse.center.x, ellipse.center.y)),
-          Kind::Center,
-        ),
+        (transform.xy(&ellipse.center), Kind::Center),
       ]);
       if !closed {
         source.ends = None;
@@ -366,13 +297,13 @@ pub(crate) fn source_curve(
         spline
           .control_points
           .iter()
-          .map(|p| (transform.apply(point(p.x, p.y)), Kind::Control)),
+          .map(|p| (transform.xy(p), Kind::Control)),
       );
       source.nodes.extend(
         spline
           .fit_points
           .iter()
-          .map(|p| (transform.apply(point(p.x, p.y)), Kind::Fit)),
+          .map(|p| (transform.xy(p), Kind::Fit)),
       );
     }
     _ => return None,
@@ -380,20 +311,42 @@ pub(crate) fn source_curve(
   Some(source)
 }
 
+fn polyline_vertices(
+  poly: &dxf::entities::Polyline,
+  transform: Transform3,
+) -> (Vec<(Point, f64)>, Transform2) {
+  if poly.flags & (8 | 16 | 64) == 0 {
+    let vertices = poly
+      .vertices()
+      .map(|v| (point(v.location.x, v.location.y), v.bulge))
+      .collect();
+    (
+      vertices,
+      transform.in_ocs(&poly.normal).plane(poly.location.z),
+    )
+  } else {
+    // Пространственная полилиния состоит из прямых, каждая вершина имеет собственную Z.
+    let vertices = poly
+      .vertices()
+      .filter(|v| v.flags & 128 == 0 || v.flags & 64 != 0)
+      .map(|v| (transform.xy(&v.location), 0.0))
+      .collect();
+    (vertices, Transform2::IDENTITY)
+  }
+}
+
 pub(crate) fn append_entity(
-  drawing: &Drawing,
   entity: &Entity,
-  transform: Transform2,
-  depth: usize,
+  transform: Transform3,
+  units: LengthUnit,
   output: &mut Vec<Primitive>,
   unsupported: &mut usize,
 ) {
   match &entity.specific {
     EntityType::Line(line) => push_path(
       output,
-      vec![point(line.p1.x, line.p1.y), point(line.p2.x, line.p2.y)],
+      vec![transform.xy(&line.p1), transform.xy(&line.p2)],
       false,
-      transform,
     ),
     EntityType::Circle(circle) => {
       push_round(
@@ -405,7 +358,7 @@ pub(crate) fn append_entity(
           sweep: std::f64::consts::TAU,
           approximate: false,
         },
-        transform.then(Transform2::ocs(&circle.normal, circle.center.z)),
+        transform.in_ocs(&circle.normal).plane(circle.center.z),
       );
     }
     EntityType::Arc(arc) => {
@@ -419,37 +372,22 @@ pub(crate) fn append_entity(
           sweep,
           approximate: false,
         },
-        transform.then(Transform2::ocs(&arc.normal, arc.center.z)),
+        transform.in_ocs(&arc.normal).plane(arc.center.z),
       );
     }
     EntityType::Ellipse(ellipse) => {
-      // ELLIPSE хранит ось и нормаль в мировой системе: проецируем их полное векторное произведение.
-      let n = &ellipse.normal;
-      let a = &ellipse.major_axis;
-      let length = n.x.hypot(n.y).hypot(n.z);
-      if !length.is_finite() || length < 1e-12 {
+      let Some(minor) = ellipse_minor_axis(ellipse) else {
         *unsupported += 1;
         return;
-      }
-      let major = point(ellipse.major_axis.x, ellipse.major_axis.y);
-      let minor = point(
-        (n.y / length * a.z - n.z / length * a.y) * ellipse.minor_axis_ratio,
-        (n.z / length * a.x - n.x / length * a.z) * ellipse.minor_axis_ratio,
+      };
+      let axes = Transform2::from_axes(
+        transform.vector_xy(&ellipse.major_axis),
+        transform.vector_xy(&minor),
+        transform.xy(&ellipse.center),
       );
-      let sweep = positive_sweep(ellipse.start_parameter, ellipse.end_parameter);
-      let closed = (sweep - std::f64::consts::TAU).abs() < 0.0001;
-      let points = sample_parametric(
-        ellipse.start_parameter,
-        ellipse.start_parameter + sweep,
-        curve_segment_count(sweep),
-        |angle| {
-          Point::new(
-            ellipse.center.x + major.x * angle.cos() + minor.x * angle.sin(),
-            ellipse.center.y + major.y * angle.cos() + minor.y * angle.sin(),
-          )
-        },
-      );
-      push_path(output, points, closed, transform);
+      let start = ellipse.start_parameter;
+      let sweep = positive_sweep(start, ellipse.end_parameter);
+      push_ellipse(output, axes, start, sweep, units);
     }
     EntityType::LwPolyline(polyline) => {
       let vertices: Vec<_> = polyline
@@ -457,110 +395,37 @@ pub(crate) fn append_entity(
         .iter()
         .map(|vertex| (Point::new(vertex.x, vertex.y), vertex.bulge))
         .collect();
-      let combined = transform.then(Transform2::ocs(
-        &polyline.extrusion_direction,
-        entity.common.elevation,
-      ));
+      let combined = transform
+        .in_ocs(&polyline.extrusion_direction)
+        .plane(entity.common.elevation);
       push_bulged_polyline(output, &vertices, polyline.is_closed(), combined);
     }
     EntityType::Polyline(polyline) => {
-      let vertices: Vec<_> = polyline
-        .vertices()
-        .map(|vertex| {
-          (
-            Point::new(vertex.location.x, vertex.location.y),
-            vertex.bulge,
-          )
-        })
-        .collect();
-      // Вершины 3D-полилиний уже находятся в мировой системе координат.
-      let combined = if polyline.flags & (8 | 16 | 64) == 0 {
-        transform.then(Transform2::ocs(&polyline.normal, polyline.location.z))
-      } else {
-        transform
-      };
+      let (vertices, combined) = polyline_vertices(polyline, transform);
       push_bulged_polyline(output, &vertices, polyline.is_closed(), combined);
     }
     EntityType::Spline(spline) => {
-      let points = sample_spline(spline);
+      let points = projected_spline(spline, transform);
       let new_index = output.len();
-      push_path(output, points, spline.is_closed(), transform);
+      push_path(output, points, spline.is_closed());
       if let Some(Primitive::Path { points, curves, .. }) = output.get_mut(new_index)
         && let Some(curve) = recognize_circular_spline(points)
       {
         *curves = vec![MeasureCurve::Round(curve)];
       }
     }
-    EntityType::Solid(solid) => {
-      let points = [
-        &solid.first_corner,
-        &solid.second_corner,
-        &solid.fourth_corner,
-        &solid.third_corner,
-      ]
-      .into_iter()
-      .map(|corner| {
-        Transform2::ocs(&solid.extrusion_direction, corner.z).apply(point(corner.x, corner.y))
-      })
-      .collect();
-      push_path(output, points, true, transform);
-    }
     EntityType::Face3D(face) => push_path(
       output,
       vec![
-        point(face.first_corner.x, face.first_corner.y),
-        point(face.second_corner.x, face.second_corner.y),
-        point(face.third_corner.x, face.third_corner.y),
-        point(face.fourth_corner.x, face.fourth_corner.y),
+        transform.xy(&face.first_corner),
+        transform.xy(&face.second_corner),
+        transform.xy(&face.third_corner),
+        transform.xy(&face.fourth_corner),
       ],
       true,
-      transform,
     ),
-    EntityType::ModelPoint(model_point) => output.push(Primitive::Point(
-      transform.apply(point(model_point.location.x, model_point.location.y)),
-    )),
-    EntityType::Insert(insert) if depth < MAX_RECURSION_DEPTH => {
-      let key = crate::raw_dxf::name_key(&insert.name);
-      if let Some(block) = drawing
-        .blocks()
-        .find(|block| crate::raw_dxf::name_key(&block.name) == key)
-      {
-        let rows = insert.row_count.max(1) as usize;
-        let columns = insert.column_count.max(1) as usize;
-        for row in 0..rows {
-          for column in 0..columns {
-            let location = Point::new(
-              insert.location.x + column as f64 * insert.column_spacing,
-              insert.location.y + row as f64 * insert.row_spacing,
-            );
-            let insert_transform = Transform2::insert(
-              location,
-              point(block.base_point.x, block.base_point.y),
-              insert.x_scale_factor,
-              insert.y_scale_factor,
-              insert.rotation,
-            );
-            let combined = transform
-              .then(Transform2::ocs(
-                &insert.extrusion_direction,
-                insert.location.z,
-              ))
-              .then(insert_transform);
-            for block_entity in &block.entities {
-              append_entity(
-                drawing,
-                block_entity,
-                combined,
-                depth + 1,
-                output,
-                unsupported,
-              );
-            }
-          }
-        }
-      } else {
-        *unsupported += 1;
-      }
+    EntityType::ModelPoint(model_point) => {
+      output.push(Primitive::Point(transform.xy(&model_point.location)));
     }
     _ => *unsupported += 1,
   }
@@ -614,7 +479,11 @@ fn push_bulged_polyline(
     }
     points.extend(segment);
   }
-  push_path(output, points, closed, transform);
+  push_path(
+    output,
+    points.into_iter().map(|p| transform.apply(p)).collect(),
+    closed,
+  );
   if let Some(Primitive::Path { curves, .. }) = output.last_mut() {
     *curves = measure_curves;
   }
@@ -676,6 +545,10 @@ pub(crate) fn sample_bulge(start: Point, end: Point, bulge: f64) -> Vec<Point> {
 }
 
 pub(crate) fn sample_spline(spline: &dxf::entities::Spline) -> Vec<Point> {
+  projected_spline(spline, Transform3::IDENTITY)
+}
+
+fn projected_spline(spline: &dxf::entities::Spline, transform: Transform3) -> Vec<Point> {
   if spline.control_points.len() >= 2 {
     let degree =
       (spline.degree_of_curve.max(1) as usize).min(spline.control_points.len().saturating_sub(1));
@@ -685,6 +558,11 @@ pub(crate) fn sample_spline(spline: &dxf::entities::Spline) -> Vec<Point> {
       let end = spline.knot_values[point_count];
       if end > start {
         let segments = (point_count * 12).clamp(CURVE_SEGMENTS, 480);
+        let projected: Vec<_> = spline
+          .control_points
+          .iter()
+          .map(|p| transform.xy(p))
+          .collect();
         return (0..=segments)
           .filter_map(|index| {
             let ratio = index as f64 / segments as f64;
@@ -693,7 +571,7 @@ pub(crate) fn sample_spline(spline: &dxf::entities::Spline) -> Vec<Point> {
             } else {
               start + (end - start) * ratio
             };
-            evaluate_spline(spline, degree, parameter)
+            evaluate_spline(spline, &projected, degree, parameter)
           })
           .collect();
       }
@@ -705,13 +583,15 @@ pub(crate) fn sample_spline(spline: &dxf::entities::Spline) -> Vec<Point> {
   } else {
     &spline.control_points
   };
-  source
-    .iter()
-    .map(|point| Point::new(point.x, point.y))
-    .collect()
+  source.iter().map(|p| transform.xy(p)).collect()
 }
 
-fn evaluate_spline(spline: &dxf::entities::Spline, degree: usize, parameter: f64) -> Option<Point> {
+fn evaluate_spline(
+  spline: &dxf::entities::Spline,
+  projected: &[Point],
+  degree: usize,
+  parameter: f64,
+) -> Option<Point> {
   let count = spline.control_points.len();
   let knots = &spline.knot_values;
   let last_span = count.saturating_sub(1);
@@ -724,7 +604,7 @@ fn evaluate_spline(spline: &dxf::entities::Spline, degree: usize, parameter: f64
   let mut working = Vec::with_capacity(degree + 1);
   for local in 0..=degree {
     let index = span - degree + local;
-    let source = &spline.control_points[index];
+    let source = projected[index];
     let weight = spline.weight_values.get(index).copied().unwrap_or(1.0);
     working.push((source.x * weight, source.y * weight, weight));
   }
@@ -752,11 +632,7 @@ fn evaluate_spline(spline: &dxf::entities::Spline, degree: usize, parameter: f64
   (result.2.abs() > 1.0e-12).then(|| Point::new(result.0 / result.2, result.1 / result.2))
 }
 
-fn push_path(output: &mut Vec<Primitive>, points: Vec<Point>, closed: bool, transform: Transform2) {
-  let points: Vec<_> = points
-    .into_iter()
-    .map(|point| transform.apply(point))
-    .collect();
+fn push_path(output: &mut Vec<Primitive>, points: Vec<Point>, closed: bool) {
   if points.len() >= 2 {
     let curves = if points.len() == 2 {
       vec![MeasureCurve::Line {
@@ -779,14 +655,42 @@ fn push_path(output: &mut Vec<Primitive>, points: Vec<Point>, closed: bool, tran
   }
 }
 
+fn push_ellipse(
+  output: &mut Vec<Primitive>,
+  axes: Transform2,
+  start: f64,
+  sweep: f64,
+  units: LengthUnit,
+) {
+  use std::f64::consts::TAU;
+  let tolerance = crate::diagnostics::JOIN_TOLERANCE / units.factor();
+  // Неполный оборот сохраняет оба конца. Стыковку в пределах допуска проверяет граф детали.
+  let at = |angle: f64| axes.apply(point(angle.cos(), angle.sin()));
+  let closed = sweep == TAU
+    || ((TAU - sweep).abs() <= 1e-12
+      && crate::planar::distance(at(start), at(start + sweep)) <= tolerance);
+  // Верхняя оценка отклонения хорды от кривой — max|p''| * шаг² / 8.
+  // Норма обеих осей учитывает сдвиг угла между ними при неравномерном масштабе.
+  let radius = axes.a.hypot(axes.b).hypot(axes.c.hypot(axes.d));
+  let full = ((TAU * (radius / (8.0 * tolerance)).sqrt()).ceil() as usize)
+    .clamp(24, 2048)
+    .next_multiple_of(4);
+  let segments = ((full as f64 * sweep.abs() / TAU).ceil() as usize).clamp(4, full);
+  let mut points = sample_parametric(start, start + sweep, segments, at);
+  if closed {
+    points[segments] = points[0];
+  }
+  push_path(output, points, closed);
+}
+
 fn push_round(output: &mut Vec<Primitive>, curve: RoundCurve, transform: Transform2) {
   let points = sample_parametric(
     curve.start,
     curve.start + curve.sweep,
     curve_segment_count(curve.sweep),
-    |angle| curve.point_at(angle),
+    |angle| transform.apply(curve.point_at(angle)),
   );
-  push_path(output, points, curve.is_full(), transform);
+  push_path(output, points, curve.is_full());
   if let (Some(curve), Some(Primitive::Path { curves, .. })) =
     (transform.round(curve), output.last_mut())
   {
@@ -881,14 +785,6 @@ fn degree_sweep(start_degrees: f64, end_degrees: f64) -> (f64, f64) {
   let start = start_degrees.to_radians();
   let end = end_degrees.to_radians();
   (start, positive_sweep(start, end))
-}
-
-fn positive_sweep(start: f64, end: f64) -> f64 {
-  let mut sweep = end - start;
-  while sweep <= 0.0 {
-    sweep += std::f64::consts::TAU;
-  }
-  sweep.min(std::f64::consts::TAU)
 }
 
 fn padded_degenerate_bounds(mut bounds: Bounds) -> Bounds {
@@ -1446,14 +1342,20 @@ mod tests {
 
   #[test]
   fn insert_transform_respects_base_point_rotation_and_scale() {
-    let transform = Transform2::insert(
-      Point::new(100.0, 50.0),
-      Point::new(10.0, 0.0),
-      2.0,
-      3.0,
-      90.0,
+    let base = DxfPoint::new(10.0, 0.0, 0.0);
+    let transform = Transform3::insert(
+      &Insert {
+        location: DxfPoint::new(100.0, 50.0, 0.0),
+        x_scale_factor: 2.0,
+        y_scale_factor: 3.0,
+        rotation: 90.0,
+        ..Default::default()
+      },
+      &base,
+      0,
+      0,
     );
-    let result = transform.apply(Point::new(10.0, 0.0));
+    let result = transform.xy(&base);
     assert!((result.x - 100.0).abs() < 0.001);
     assert!((result.y - 50.0).abs() < 0.001);
   }
@@ -1576,7 +1478,9 @@ mod tests {
 
   #[test]
   fn ocs_accounts_for_elevation_and_normalizes_normal() {
-    let projected = Transform2::ocs(&Vector::new(0.0, 2.0, 0.0), 7.0).apply(Point::new(10.0, 20.0));
+    let projected = Transform3::ocs(&Vector::new(0.0, 2.0, 0.0))
+      .plane(7.0)
+      .apply(Point::new(10.0, 20.0));
     assert_eq!(projected, Point::new(-10.0, 7.0));
   }
 

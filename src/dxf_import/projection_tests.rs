@@ -259,14 +259,17 @@ fn elevation_spatial_vertices_and_control_points_are_projected_with_individual_z
 
 #[test]
 fn ellipse_tiny_angular_gap_at_large_scale_stays_open_and_bounded() {
-  let item = imported(
-    vec![ellipse(1e12, 0.8, TAU - 1e-13)],
-    None,
-    Units::Millimeters,
-  );
-  let (points, _) = path(&item, 0);
+  // Писатель DXF округляет параметры до 12 знаков, поэтому передаём числа напрямую.
+  let mut drawing = Drawing::new();
+  drawing.header.default_drawing_units = Units::Millimeters;
+  drawing.add_entity(Entity::new(ellipse(1e12, 0.8, TAU - 1e-13)));
+  let (geometry, appearance, _) = crate::dxf_scene::extract(&drawing, &Default::default());
+  let Primitive::Path { points, .. } = &geometry[0] else {
+    panic!()
+  };
   assert!(distance(points[0], *points.last().unwrap()) > 0.01);
-  assert!(item.appearance.source_curves[&0].seam().is_none());
+  assert!(points[points.len() / 2].x < -0.99e12);
+  assert!(appearance.source_curves[&0].seam().is_none());
   assert!(points.len() <= 4097);
 }
 
