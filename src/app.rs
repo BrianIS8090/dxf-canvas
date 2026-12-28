@@ -26,7 +26,9 @@ const ROTATION_HANDLE_RADIUS: f32 = 10.0;
 const DEFAULT_LABEL_FONT_SIZE: f32 = 16.0;
 
 mod geometry_ui;
+mod history;
 mod origin;
+mod space_dimensions;
 mod workspace_ui;
 
 #[derive(Clone, Copy, Debug)]
@@ -58,7 +60,11 @@ impl ResizeCorner {
 #[derive(Clone, Copy, Debug)]
 enum CanvasInteraction {
   Pan,
-  MoveItem(usize),
+  MoveItem {
+    index: usize,
+    start: Pos2,
+    offset: Point,
+  },
   RotateItem {
     index: usize,
     start_angle: f64,
@@ -76,6 +82,8 @@ enum CanvasInteraction {
 
 pub struct DxfCanvasApp {
   items: Vec<DrawingItem>,
+  history: history::History,
+  isolation: Option<history::FileMask>,
   errors: Vec<String>,
   world_bounds: Option<Bounds>,
   view_center: Point,
@@ -83,10 +91,13 @@ pub struct DxfCanvasApp {
   needs_layout: bool,
   needs_fit: bool,
   fit_initial_import: bool,
+  selection_before_import: Option<usize>,
+  check_after_import: bool,
   selected_item: Option<usize>,
   interaction: Option<CanvasInteraction>,
   label_font_size: f32,
   measurements: MeasurementState,
+  inactive_dimensions: space_dimensions::InactiveDimensions,
   diagnostics: DiagnosticsState,
   layer_filter: String,
   imports: ImportQueue,
@@ -102,16 +113,21 @@ impl DxfCanvasApp {
     let mut app = Self {
       items: Vec::new(),
       errors: Vec::new(),
+      history: history::History::default(),
+      isolation: None,
       world_bounds: None,
       view_center: Point::default(),
       zoom: 1.0,
       needs_layout: false,
       needs_fit: false,
       fit_initial_import: false,
+      selection_before_import: None,
+      check_after_import: false,
       selected_item: None,
       interaction: None,
       label_font_size: DEFAULT_LABEL_FONT_SIZE,
       measurements: MeasurementState::default(),
+      inactive_dimensions: Default::default(),
       diagnostics: DiagnosticsState::default(),
       layer_filter: String::new(),
       imports: ImportQueue::default(),
@@ -140,6 +156,10 @@ impl DxfCanvasApp {
   }
 
   fn add_paths(&mut self, paths: Vec<PathBuf>) {
+    self.finish_motion();
+    if !self.imports.is_busy() {
+      self.selection_before_import = self.selected_item;
+    }
     self.errors.extend(self.imports.enqueue(paths, &self.items));
     if self.imports.is_busy() {
       if self.items.is_empty() {
@@ -149,48 +169,72 @@ impl DxfCanvasApp {
     }
   }
 
+  fn cancel_imports(&mut self) {
+    if self.imports.is_busy() {
+      self.imports.cancel();
+      self.selected_item = self.selection_before_import.take();
+      self.finish_import_batch();
+    }
+  }
+
+  fn finish_import_batch(&mut self) {
+    self.selection_before_import = None;
+    // Вписываем только первую загрузку в пустое окно. Последующие импорты не двигают вид.
+    if std::mem::take(&mut self.fit_initial_import) {
+      self.needs_fit = !self.items.is_empty();
+    }
+    if std::mem::take(&mut self.check_after_import) {
+      self.refresh_checks();
+    }
+  }
+
   fn poll_imports(&mut self, context: &egui::Context) {
-    if let Some(result) = self.imports.poll(context, self.diagnostics.enabled) {
+    // Закреплённая область определяется в координатах холста после размещения.
+    let immediate = self.diagnostics.enabled
+      && self.isolation.is_none()
+      && self.diagnostics.options == Default::default();
+    if let Some(result) = self.imports.poll(context, immediate) {
       match result {
         Ok(mut loaded) => {
-          if let Some(report) = loaded.report {
-            self.diagnostics.reports.push(report);
+          if self.diagnostics.enabled {
+            if let Some(report) = loaded
+              .report
+              .filter(|_| immediate && !self.check_after_import)
+            {
+              self.diagnostics.reports.push(report);
+            } else {
+              self.diagnostics.invalidate();
+              self.check_after_import = true;
+            }
           }
           self.diagnostics.clear_selection();
           place_new_item(&mut loaded.item, &self.items);
+          loaded.item.appearance.hidden = self.isolation.is_some();
+          if loaded.item.is_visible() {
+            self.selected_item = Some(self.items.len());
+          }
           self.items.push(loaded.item);
-          self.selected_item = Some(self.items.len() - 1);
           self.recalculate_world_bounds();
         }
         Err(error) => self.errors.push(error),
       }
     }
-    // Вписываем только первую загрузку в пустое окно. Последующие импорты не двигают вид.
-    if self.fit_initial_import && !self.imports.is_busy() {
-      self.needs_fit = !self.items.is_empty();
-      self.fit_initial_import = false;
+    if !self.imports.is_busy() {
+      self.finish_import_batch();
     }
-  }
-
-  fn perform_layout(&mut self, canvas_rect: Rect) {
-    if self.measurements.tool == Tool::Align {
-      self.measurements.set_tool(Tool::Align);
-    }
-    let aspect = (canvas_rect.width() / canvas_rect.height().max(1.0)) as f64;
-    self.world_bounds = arrange(&mut self.items, aspect);
-    self.needs_layout = false;
   }
 
   fn recalculate_world_bounds(&mut self) {
     let mut bounds = Bounds::empty();
-    for item in &self.items {
-      bounds.include_bounds(item.placed_bounds());
+    for item in self.items.iter().filter(|item| item.is_visible()) {
+      bounds.include_bounds(item.world_bounds(item.canvas_bounds()));
     }
     self.world_bounds = bounds.is_valid().then_some(bounds);
   }
 
   fn fit_all(&mut self, canvas_rect: Rect) {
     let Some(bounds) = self.world_bounds else {
+      self.needs_fit = false;
       return;
     };
     let usable_width = (canvas_rect.width() - CANVAS_PADDING * 2.0).max(1.0);
@@ -210,7 +254,11 @@ impl DxfCanvasApp {
     let Some(selection) = self.diagnostics.take_focus_request() else {
       return;
     };
-    let Some(item) = self.items.get(selection.item) else {
+    let Some(item) = self
+      .items
+      .get(selection.item)
+      .filter(|item| item.is_visible())
+    else {
       return;
     };
     let Some(finding) = self
@@ -257,7 +305,31 @@ impl DxfCanvasApp {
         input.pointer.button_down(PointerButton::Middle),
         input.pointer.button_released(PointerButton::Middle),
         input.pointer.delta(),
-        input.smooth_scroll_delta.y,
+        if input.modifiers.ctrl {
+          // Читаем физический поворот колеса, чтобы инерция прокрутки не меняла
+          // масштаб после Ctrl+Z и один жест не распадался на десятки кадров.
+          input
+            .raw
+            .events
+            .iter()
+            .filter_map(|event| {
+              if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                Some(
+                  delta.y
+                    * match unit {
+                      egui::MouseWheelUnit::Point => 1.0,
+                      egui::MouseWheelUnit::Line => 40.0,
+                      egui::MouseWheelUnit::Page => canvas_rect.height(),
+                    },
+                )
+              } else {
+                None
+              }
+            })
+            .sum()
+        } else {
+          input.smooth_scroll_delta.y
+        },
         input.modifiers.ctrl,
         input.modifiers.shift,
       )
@@ -281,17 +353,7 @@ impl DxfCanvasApp {
           }
           if primary_pressed {
             let view = self.transform(canvas_rect);
-            if self.measurements.tool == Tool::Align {
-              if let Some(index) = self
-                .measurements
-                .align_click(&mut self.items, view, pointer)
-              {
-                self.selected_item = Some(index);
-                self.recalculate_world_bounds();
-              }
-            } else {
-              self.measurements.click(&self.items, view, pointer);
-            }
+            self.measurement_click(view, pointer);
           }
         }
         if ui.input(|input| input.pointer.button_pressed(PointerButton::Secondary)) {
@@ -312,13 +374,14 @@ impl DxfCanvasApp {
       && primary_pressed
       && let Some(pointer) = ui.input(|input| input.pointer.press_origin()).or(pointer)
     {
-      let handle = self.selected_item.and_then(|index| {
+      let handle = self.visible_selection().and_then(|index| {
         resize_handle_at(&self.items[index], transform, pointer).map(|corner| (index, corner))
       });
       let rotate = self
-        .selected_item
+        .visible_selection()
         .filter(|&index| rotation_handle_at(&self.items[index], transform, pointer));
       if let Some(index) = rotate {
+        self.begin_motion(index, history::Gesture::Drag);
         let item = &self.items[index];
         let center = transform.world_to_screen(item.world_point(item.bounds.center()));
         self.interaction = Some(CanvasInteraction::RotateItem {
@@ -327,8 +390,9 @@ impl DxfCanvasApp {
           start_rotation: item.rotation.radians(),
         });
       } else if let Some((index, corner)) = handle {
+        self.begin_motion(index, history::Gesture::Drag);
         let item = &self.items[index];
-        let anchor_local = corner.opposite_local(item.bounds);
+        let anchor_local = corner.opposite_local(item.canvas_bounds());
         let anchor_world = item.world_point(anchor_local);
         let pointer_world = transform.screen_to_world(pointer);
         self.interaction = Some(CanvasInteraction::ScaleItem {
@@ -340,8 +404,13 @@ impl DxfCanvasApp {
           start_scale: item.scale,
         });
       } else if let Some(index) = hit_test_items(&self.items, transform, pointer) {
+        self.begin_motion(index, history::Gesture::Drag);
         self.selected_item = Some(index);
-        self.interaction = Some(CanvasInteraction::MoveItem(index));
+        self.interaction = Some(CanvasInteraction::MoveItem {
+          index,
+          start: pointer,
+          offset: self.items[index].offset,
+        });
       } else {
         self.selected_item = None;
         self.interaction = Some(CanvasInteraction::Pan);
@@ -369,15 +438,20 @@ impl DxfCanvasApp {
         item_changed = true;
       }
     }
-    if (primary_down || middle_down) && delta != Vec2::ZERO {
+    if (primary_down || primary_released || middle_down) && delta != Vec2::ZERO {
       match self.interaction {
-        Some(CanvasInteraction::Pan) => {
+        Some(CanvasInteraction::Pan) if primary_down || middle_down => {
           self.view_center.x -= delta.x as f64 / self.zoom as f64;
           self.view_center.y += delta.y as f64 / self.zoom as f64;
         }
-        Some(CanvasInteraction::MoveItem(index)) if primary_down => {
-          if let Some(item) = self.items.get_mut(index) {
-            move_item_by_screen_delta(item, delta, self.zoom);
+        Some(CanvasInteraction::MoveItem {
+          index,
+          start,
+          offset,
+        }) if primary_down || primary_released => {
+          if let (Some(item), Some(pointer)) = (self.items.get_mut(index), pointer) {
+            item.offset = offset;
+            move_item_by_screen_delta(item, pointer - start, self.zoom);
             item_changed = true;
           }
         }
@@ -388,7 +462,7 @@ impl DxfCanvasApp {
           start_distance,
           start_scale,
           ..
-        }) if primary_down => {
+        }) if primary_down || primary_released => {
           if let (Some(item), Some(pointer)) = (self.items.get_mut(index), pointer) {
             let pointer_world = transform.screen_to_world(pointer);
             let scale = (start_scale * distance(pointer_world, anchor_world) / start_distance)
@@ -401,14 +475,12 @@ impl DxfCanvasApp {
       }
     }
 
-    if response.hovered()
-      && scroll.abs() > 0.01
-      && !matches!(self.interaction, Some(CanvasInteraction::RotateItem { .. }))
-    {
+    if response.hovered() && scroll.abs() > 0.01 && self.interaction.is_none() {
       let pointer = pointer.unwrap_or(canvas_rect.center());
       if ctrl {
-        let index = hit_test_items(&self.items, transform, pointer).or(self.selected_item);
+        let index = hit_test_items(&self.items, transform, pointer).or(self.visible_selection());
         if let Some(index) = index {
+          self.begin_motion(index, history::Gesture::Wheel(ui.input(|input| input.time)));
           self.selected_item = Some(index);
           let world_anchor = transform.screen_to_world(pointer);
           let item = &mut self.items[index];
@@ -423,16 +495,21 @@ impl DxfCanvasApp {
       }
     }
 
-    if primary_released || middle_released {
+    if item_changed {
+      self.update_motion();
+    }
+    if primary_released
+      || middle_released
+      || (!primary_down && !middle_down && self.interaction.is_some())
+    {
+      self.finish_motion();
       self.interaction = None;
     }
-    if item_changed {
-      self.recalculate_world_bounds();
-    }
+    self.finish_idle_wheel(ui.ctx());
 
     let cursor = match self.interaction {
       Some(CanvasInteraction::Pan) if primary_down || middle_down => egui::CursorIcon::Grabbing,
-      Some(CanvasInteraction::MoveItem(_)) if primary_down => egui::CursorIcon::Grabbing,
+      Some(CanvasInteraction::MoveItem { .. }) if primary_down => egui::CursorIcon::Grabbing,
       Some(CanvasInteraction::RotateItem { .. }) => egui::CursorIcon::Grabbing,
       Some(CanvasInteraction::ScaleItem { index, corner, .. }) => {
         resize_cursor(&self.items[index], corner)
@@ -440,7 +517,7 @@ impl DxfCanvasApp {
       _ if response.hovered() => pointer
         .and_then(|pointer| {
           self
-            .selected_item
+            .visible_selection()
             .and_then(|index| {
               let item = &self.items[index];
               if rotation_handle_at(item, transform, pointer) {
@@ -462,7 +539,7 @@ impl DxfCanvasApp {
     if response.hovered()
       && pointer.is_some_and(|p| {
         self
-          .selected_item
+          .visible_selection()
           .is_some_and(|i| rotation_handle_at(&self.items[i], transform, p))
       })
     {
@@ -510,11 +587,16 @@ impl DxfCanvasApp {
       {
         self.choose_files();
       }
+    } else if self.visible_file_indices().next().is_none() {
+      self.show_visibility_recovery(ui, rect);
     } else {
       let transform = self.transform(rect);
       let painter = painter.with_clip_rect(rect);
       let mut labels = Vec::new();
       for (index, item) in self.items.iter().enumerate() {
+        if !item.is_visible() {
+          continue;
+        }
         draw_item(
           &painter,
           item,
@@ -527,10 +609,13 @@ impl DxfCanvasApp {
       }
       if self.diagnostics.enabled {
         for (item, report) in self.items.iter().zip(&self.diagnostics.reports) {
+          if !item.is_visible() {
+            continue;
+          }
           paint_report(&painter, item, report, transform, self.diagnostics.filter);
         }
       }
-      if let Some(index) = self.selected_item
+      if let Some(index) = self.visible_selection()
         && let Some(item) = self.items.get(index)
       {
         self
@@ -545,7 +630,11 @@ impl DxfCanvasApp {
         }
       }
       for dimension in &self.measurements.completed {
-        if let Some(item) = self.items.get(dimension.item) {
+        if let Some(item) = self
+          .items
+          .get(dimension.item)
+          .filter(|item| item.is_visible())
+        {
           paint_dimension(
             &painter,
             dimension,
@@ -557,7 +646,7 @@ impl DxfCanvasApp {
         }
       }
       if let Some(snap) = self.measurements.start_snap()
-        && let Some(item) = self.items.get(snap.item)
+        && let Some(item) = self.items.get(snap.item).filter(|item| item.is_visible())
       {
         paint_snap(&painter, snap, item, transform);
       }
@@ -580,6 +669,10 @@ impl DxfCanvasApp {
           .hover_snap(&self.items, transform, pointer);
         if self.measurements.tool == Tool::Align
           && let Some(anchor) = self.measurements.start_snap()
+          && self
+            .items
+            .get(anchor.item)
+            .is_some_and(DrawingItem::is_visible)
         {
           let target = hover
             .map(|snap| transform.world_to_screen(self.items[snap.item].world_point(snap.point)));
@@ -604,7 +697,10 @@ impl DxfCanvasApp {
       }
       if self.diagnostics.enabled
         && let Some(selection) = self.diagnostics.selected
-        && let Some(item) = self.items.get(selection.item)
+        && let Some(item) = self
+          .items
+          .get(selection.item)
+          .filter(|item| item.is_visible())
         && let Some(finding) = self
           .diagnostics
           .reports
@@ -646,42 +742,11 @@ impl DxfCanvasApp {
       .screen_to_world(canvas_rect.center());
   }
 
-  fn remove_item(&mut self, index: usize) {
-    self.workspace.origin.invalidate();
-    self.measurements.remove_item(index);
-    self.items.remove(index);
-    if self.items.len() < 2 && self.measurements.tool == Tool::Align {
-      self.measurements.set_tool(Tool::Select);
-    }
-    if index < self.diagnostics.reports.len() {
-      self.diagnostics.reports.remove(index);
-    }
-    self.diagnostics.clear_selection();
-    self.selected_item = match self.selected_item {
-      Some(selected) if selected == index => None,
-      Some(selected) if selected > index => Some(selected - 1),
-      selected => selected,
-    };
-    self.interaction = None;
-    self.recalculate_world_bounds();
-    if self.items.is_empty() {
-      self.needs_layout = false;
-      self.needs_fit = false;
-    }
-  }
-
-  fn undo_active_tool(&mut self) {
-    if self.measurements.tool == Tool::Align {
-      if let Some(index) = self.measurements.undo_alignment(&mut self.items) {
-        self.selected_item = Some(index);
-        self.recalculate_world_bounds();
-      }
-    } else {
-      self.measurements.undo();
-    }
-  }
-
   fn handle_shortcuts_and_drop(&mut self, context: &egui::Context) {
+    if self.imports.is_busy() && context.input(|input| input.key_pressed(egui::Key::Escape)) {
+      self.cancel_imports();
+      return;
+    }
     if self.checking.is_busy() || self.workspace_dialog_open() {
       return;
     }
@@ -704,6 +769,7 @@ impl DxfCanvasApp {
         self.workspace.help_open = !self.workspace.help_open;
       }
       if context.input(|input| input.key_pressed(egui::Key::Escape)) {
+        self.finish_motion();
         self.measurements.cancel();
         self.interaction = None;
       }
@@ -721,9 +787,10 @@ impl DxfCanvasApp {
         (egui::Key::G, Tool::Angle),
         (egui::Key::A, Tool::Region),
       ] {
-        if (tool != Tool::Align || self.items.len() >= 2)
+        if (tool != Tool::Align || self.visible_file_indices().nth(1).is_some())
           && context.input(|input| input.modifiers == Modifiers::NONE && input.key_pressed(key))
         {
+          self.finish_motion();
           self.measurements.set_tool(tool);
           self.interaction = None;
         }
@@ -750,6 +817,10 @@ impl eframe::App for DxfCanvasApp {
     let context = root_ui.ctx().clone();
     self.updates.poll(&context);
     self.handle_shortcuts_and_drop(&context);
+    // Действие пользователя имеет приоритет над результатом, пришедшим в этом же кадре.
+    if show_loading(&context, &self.imports) {
+      self.cancel_imports();
+    }
     if !self.checking.is_busy() {
       self.poll_imports(&context);
     }
@@ -797,7 +868,6 @@ impl eframe::App for DxfCanvasApp {
     egui::CentralPanel::default()
       .frame(egui::Frame::NONE)
       .show(root_ui, |ui| self.draw_canvas(ui));
-    show_loading(&context, &self.imports);
     self.checking.show(&context);
     self.show_workspace_dialogs(&context);
     self.updates.show(&context);
@@ -940,7 +1010,7 @@ fn draw_item(
 }
 
 fn item_screen_rect(item: &DrawingItem, transform: ViewTransform) -> Rect {
-  let bounds = item.placed_bounds();
+  let bounds = item.world_bounds(item.canvas_bounds());
   Rect::from_two_pos(
     transform.world_to_screen(Point::new(bounds.min.x, bounds.max.y)),
     transform.world_to_screen(Point::new(bounds.max.x, bounds.min.y)),
@@ -949,8 +1019,9 @@ fn item_screen_rect(item: &DrawingItem, transform: ViewTransform) -> Rect {
 
 fn selection_bounds(item: &DrawingItem, transform: ViewTransform) -> Bounds {
   let padding = 5.0 / transform.local_scale(item).max(1.0e-12);
-  let min = Point::new(item.bounds.min.x - padding, item.bounds.min.y - padding);
-  let max = Point::new(item.bounds.max.x + padding, item.bounds.max.y + padding);
+  let bounds = item.canvas_bounds();
+  let min = Point::new(bounds.min.x - padding, bounds.min.y - padding);
+  let max = Point::new(bounds.max.x + padding, bounds.max.y + padding);
   Bounds { min, max }
 }
 
@@ -966,7 +1037,7 @@ fn selection_handles(item: &DrawingItem, transform: ViewTransform) -> [(ResizeCo
 }
 
 fn rotation_handle(item: &DrawingItem, transform: ViewTransform) -> (Pos2, Pos2) {
-  let edge = Point::new(item.bounds.max.x, item.bounds.center().y);
+  let edge = Point::new(item.canvas_bounds().max.x, item.bounds.center().y);
   let axis = item.rotation.apply(Point::new(1.0, 0.0));
   let direction = egui::vec2(axis.x as f32, -axis.y as f32);
   let anchor = transform.world_to_screen(item.world_point(edge)) + direction * 5.0;
@@ -1029,12 +1100,16 @@ fn hit_test_items(items: &[DrawingItem], transform: ViewTransform, pointer: Pos2
     .enumerate()
     .rev()
     .find(|(_, item)| {
+      if !item.is_visible() {
+        return false;
+      }
       let local = item.local_point(transform.screen_to_world(pointer));
       let pad = 5.0 / transform.local_scale(item).max(1.0e-12);
-      local.x >= item.bounds.min.x - pad
-        && local.x <= item.bounds.max.x + pad
-        && local.y >= item.bounds.min.y - pad
-        && local.y <= item.bounds.max.y + pad
+      let bounds = item.canvas_bounds();
+      local.x >= bounds.min.x - pad
+        && local.x <= bounds.max.x + pad
+        && local.y >= bounds.min.y - pad
+        && local.y <= bounds.max.y + pad
     })
     .map(|(index, _)| index)
 }
@@ -1198,16 +1273,21 @@ mod tests {
       layer_filter: String::new(),
       items: vec![item("other.dxf", Point::default()), target],
       errors: vec![],
+      history: history::History::default(),
+      isolation: None,
       world_bounds: None,
       view_center: Point::default(),
       zoom: 0.1,
       needs_layout: false,
       needs_fit: false,
       fit_initial_import: false,
+      selection_before_import: None,
+      check_after_import: false,
       selected_item: Some(0),
       interaction: None,
       label_font_size: 20.0,
       measurements: MeasurementState::default(),
+      inactive_dimensions: Default::default(),
       diagnostics: DiagnosticsState::default(),
     };
     app.measurements.set_tool(Tool::Linear);
@@ -1266,7 +1346,7 @@ mod tests {
       for shape in output.shapes {
         match shape.shape {
           egui::Shape::Mesh(mesh) => {
-            for triangle in mesh.indices.chunks_exact(3) {
+            for triangle in mesh.indices.as_chunks::<3>().0 {
               for i in 0..3 {
                 let vertex = |j| mesh.vertices[triangle[j] as usize].pos;
                 edge(vertex(i), vertex((i + 1) % 3));
@@ -1529,6 +1609,8 @@ mod tests {
       Modifiers::NONE,
     );
     assert!(app.interaction.is_none());
+    app.undo_active_tool();
+    assert_eq!(app.items[0].rotation.radians(), 0.0);
     assert_eq!(app.items[1].placed_bounds(), second);
     assert_eq!(format!("{:?}", app.items[0].primitives), source);
     assert_eq!(app.measurements.completed.len(), 1);
@@ -1591,6 +1673,58 @@ mod tests {
   }
 
   #[test]
+  fn workspace_undo_restores_file_selection_and_dimensions_in_order() {
+    let mut app = focus_test_app();
+    app.measurements.completed.insert(
+      0,
+      crate::measurement::Dimension::linear(
+        0,
+        Point::default(),
+        Point::new(20.0, 0.0),
+        Point::new(10.0, 10.0),
+      ),
+    );
+    app.items.push(item("target.dxf", Point::new(600.0, 500.0)));
+    app.items[2].path = PathBuf::from("other/target.dxf");
+    app.selected_item = Some(2);
+    let before = format!("{:?}", app.items);
+    let dimensions = format!("{:?}", app.measurements.completed);
+    app.remove_item(0);
+    assert_eq!(app.selected_item, Some(1));
+    assert_eq!(app.measurements.completed[0].item, 0);
+    app.undo_active_tool();
+    assert_eq!(app.selected_item, Some(2));
+    assert_eq!(format!("{:?}", app.items), before);
+    assert_eq!(format!("{:?}", app.measurements.completed), dimensions);
+  }
+
+  #[test]
+  fn workspace_undo_layout_keeps_previous_dimensions_and_view() {
+    let mut app = focus_test_app();
+    let before = (
+      app.items[0].offset,
+      app.items[1].offset,
+      app.zoom,
+      app.view_center,
+    );
+    let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+    app.perform_layout(canvas);
+    app.fit_all(canvas);
+    assert_ne!(app.items[1].offset, before.1);
+    app.undo_active_tool();
+    assert_eq!(app.measurements.completed.len(), 1);
+    assert_eq!(
+      (
+        app.items[0].offset,
+        app.items[1].offset,
+        app.zoom,
+        app.view_center
+      ),
+      before
+    );
+  }
+
+  #[test]
   fn removing_a_file_keeps_remaining_placement_rotation_dimensions_and_view() {
     let mut app = focus_test_app();
     app.items[1].rotation = crate::geometry::Rotation::new(0.8);
@@ -1611,6 +1745,48 @@ mod tests {
     app.remove_item(0);
     assert!(app.items.is_empty() && app.world_bounds.is_none());
     assert!(app.measurements.completed.is_empty());
+  }
+
+  #[test]
+  fn loading_escape_keeps_previous_selection_measurements_and_finished_files() {
+    let context = egui::Context::default();
+    let mut app = focus_test_app();
+    app.selected_item = Some(1);
+    let view = (app.view_center, app.zoom);
+    let dimensions = format!("{:?}", app.measurements.completed);
+    app.add_paths(vec![
+      "examples/measurement_demo.dxf".into(),
+      "examples/advanced_demo.dxf".into(),
+    ]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.items.len() == 2 {
+      app.poll_imports(&context);
+      assert!(std::time::Instant::now() < deadline);
+      std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(app.imports.is_busy());
+    let mut output = context.run_ui(
+      egui::RawInput {
+        events: vec![egui::Event::Key {
+          key: egui::Key::Escape,
+          physical_key: None,
+          pressed: true,
+          repeat: false,
+          modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+      },
+      |_| app.handle_shortcuts_and_drop(&context),
+    );
+    output.textures_delta.clear();
+    app.poll_imports(&context);
+    assert!(!app.imports.is_busy());
+    assert_eq!(app.items.len(), 3);
+    assert_eq!(app.selected_item, Some(1));
+    assert_eq!(app.diagnostics.reports.len(), 3);
+    assert_eq!(format!("{:?}", app.measurements.completed), dimensions);
+    assert_eq!((app.view_center, app.zoom), view);
+    assert!(app.errors.is_empty());
   }
 
   #[test]

@@ -37,6 +37,7 @@ struct CheckSource {
   unsupported: usize,
   unit_factor: f64,
   known_units: bool,
+  visible: bool,
   bounds: Bounds,
   layers: Vec<bool>,
   styles: Vec<bool>,
@@ -58,6 +59,7 @@ impl CheckSource {
       unsupported: item.unsupported_entities,
       unit_factor: item.units.factor(),
       known_units: item.units.is_known(),
+      visible: item.is_visible(),
       bounds: item.bounds,
       layers: item
         .appearance
@@ -139,7 +141,8 @@ impl CheckJob {
       .iter()
       .enumerate()
       .map(|(index, item)| {
-        let selected = options.file.is_none_or(|i| i == index)
+        let selected = item.is_visible()
+          && options.file.is_none_or(|i| i == index)
           && self.visible.as_ref().is_none_or(|set| set.contains(&index))
           && options
             .area

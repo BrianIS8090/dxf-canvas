@@ -3,6 +3,7 @@ use std::{
   io::Read,
   path::Path,
   process::{Child, Command, Stdio},
+  sync::atomic::{AtomicBool, Ordering},
   time::{Duration, Instant},
 };
 
@@ -17,12 +18,28 @@ pub fn is_dwg(path: &Path) -> bool {
     .is_some_and(|extension| extension.eq_ignore_ascii_case("dwg"))
 }
 
+#[cfg(test)]
 pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, String> {
+  load_cancellable(path, phase, &AtomicBool::new(false))
+}
+
+pub fn load_cancellable(
+  path: &Path,
+  phase: impl Fn(&str),
+  cancelled: &AtomicBool,
+) -> Result<DrawingItem, String> {
+  let check_cancel = || {
+    if cancelled.load(Ordering::Relaxed) {
+      Err("Загрузка отменена.".to_owned())
+    } else {
+      Ok(())
+    }
+  };
+  check_cancel()?;
   if !is_dwg(path) {
     phase("Чтение DXF и подготовка чертежа…");
     return load_dxf(path).map_err(|error| error.to_string());
   }
-  phase("Преобразование DWG → DXF…");
   let mut header = [0_u8; 6];
   File::open(path)
     .and_then(|mut file| file.read_exact(&mut header))
@@ -61,6 +78,7 @@ pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, St
     use std::os::windows::process::CommandExt;
     command.creation_flags(0x0800_0000);
   }
+  check_cancel()?;
   let mut child = ChildGuard(
     command
       .spawn()
@@ -68,8 +86,11 @@ pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, St
   );
   #[cfg(windows)]
   let _job = WindowsJob::attach(&child.0)?;
+  phase("Преобразование DWG → DXF…");
   let started = Instant::now();
   let status = loop {
+    // ChildGuard завершает только созданный здесь процесс и ждёт его выхода.
+    check_cancel()?;
     if let Some(status) = child.0.try_wait().map_err(|error| error.to_string())? {
       break status;
     }
@@ -86,6 +107,7 @@ pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, St
   let report = bounded_text(&directory.path().join("report.json"), 640_000)?;
   let warnings = conversion_warnings(&report)?;
   phase("Чтение преобразованного DXF и подготовка чертежа…");
+  check_cancel()?;
   let mut item = load_dxf(&converted)
     .map_err(|error| format!("Не удалось открыть результат DWG-конвертации: {error}"))?;
   // Холст сохраняет имя и путь исходного DWG, а не временного DXF.
@@ -407,6 +429,37 @@ mod tests {
     fs::write(&input, b"broken").unwrap();
     assert!(load_drawing(&input, |_| {}).is_err());
     assert_eq!(fs::read(input).unwrap(), b"broken");
+  }
+
+  #[test]
+  #[cfg(all(windows, feature = "dwg"))]
+  fn loading_cancel_after_start_stops_only_own_converter_and_leaves_input_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let generator = directory.path().join("generator.exe");
+    fs::write(&generator, CONVERTER).unwrap();
+    let input = directory.path().join("искусственный.dwg");
+    assert!(
+      Command::new(generator)
+        .arg("--write-test-dwg")
+        .arg(&input)
+        .status()
+        .unwrap()
+        .success()
+    );
+    let before = fs::read(&input).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let result = load_cancellable(
+      &input,
+      |phase| {
+        if phase.starts_with("Преобразование DWG") {
+          cancelled.store(true, Ordering::Relaxed);
+        }
+      },
+      &cancelled,
+    );
+    assert_eq!(result.unwrap_err(), "Загрузка отменена.");
+    assert_eq!(fs::read(&input).unwrap(), before);
+    assert!(load_drawing(&input, |_| {}).is_ok());
   }
 
   #[test]

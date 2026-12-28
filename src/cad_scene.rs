@@ -177,6 +177,8 @@ pub fn select_space(item: &mut DrawingItem, index: usize) -> Result<(), String> 
   let mut spaces = std::mem::take(spaces);
   std::mem::swap(&mut item.primitives, &mut next.primitives);
   std::mem::swap(&mut item.bounds, &mut next.bounds);
+  // Скрытие относится ко всему файлу, изоляция слоёв — к своей вкладке.
+  std::mem::swap(&mut item.appearance.hidden, &mut next.appearance.hidden);
   std::mem::swap(&mut item.appearance, &mut next.appearance);
   std::mem::swap(
     &mut item.unsupported_entities,
@@ -185,12 +187,16 @@ pub fn select_space(item: &mut DrawingItem, index: usize) -> Result<(), String> 
   spaces.inactive[spaces.active] = Some(next);
   spaces.active = index;
   item.appearance.spaces = spaces;
+  item.update_layer_bounds();
   Ok(())
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Appearance {
   pub spaces: DrawingSpaces,
+  pub hidden: bool,
+  pub layer_isolation: Option<Vec<bool>>,
+  pub layer_bounds: Option<Bounds>,
   pub source_curves: std::collections::BTreeMap<usize, SourceCurve>,
   pub elevations: Vec<crate::elevation::ElevationObject>,
   pub layers: Vec<Layer>,
@@ -220,6 +226,10 @@ impl Appearance {
   }
 
   pub fn visible(&self, style: &EntityStyle) -> bool {
+    !self.hidden && self.style_on_visible_layers(style)
+  }
+
+  fn style_on_visible_layers(&self, style: &EntityStyle) -> bool {
     style.visible
       && self
         .layers
@@ -232,10 +242,11 @@ impl Appearance {
   }
 
   pub fn primitive_visible(&self, index: usize) -> bool {
-    self
-      .styles
-      .get(index)
-      .is_none_or(|style| self.visible(style))
+    !self.hidden
+      && self
+        .styles
+        .get(index)
+        .is_none_or(|style| self.style_on_visible_layers(style))
   }
 
   pub fn primitive_diagnostic(&self, index: usize) -> bool {
@@ -246,6 +257,107 @@ impl Appearance {
     for layer in &mut self.layers {
       layer.visible = layer.initial_visible;
     }
+  }
+}
+
+impl DrawingItem {
+  pub fn space_appearance(&self, space: usize) -> Option<&Appearance> {
+    let spaces = &self.appearance.spaces;
+    if space == spaces.active {
+      Some(&self.appearance)
+    } else {
+      spaces
+        .inactive
+        .get(space)?
+        .as_ref()
+        .map(|scene| &scene.appearance)
+    }
+  }
+
+  pub fn set_space_layers(
+    &mut self,
+    space: usize,
+    visible: &[bool],
+    isolation: Option<Vec<bool>>,
+  ) -> Result<(), String> {
+    let active = self.appearance.spaces.active == space;
+    let appearance = if active {
+      &mut self.appearance
+    } else {
+      &mut self
+        .appearance
+        .spaces
+        .inactive
+        .get_mut(space)
+        .and_then(Option::as_mut)
+        .ok_or("Не найдена вкладка для видимости слоёв")?
+        .appearance
+    };
+    if appearance.layers.len() != visible.len()
+      || isolation
+        .as_ref()
+        .is_some_and(|prior| prior.len() != visible.len())
+    {
+      return Err("Не совпадает состав слоёв вкладки".into());
+    }
+    for (layer, &shown) in appearance.layers.iter_mut().zip(visible) {
+      layer.visible = shown;
+    }
+    appearance.layer_isolation = isolation;
+    appearance.layer_bounds = None;
+    if active {
+      self.update_layer_bounds();
+    }
+    Ok(())
+  }
+
+  pub fn is_visible(&self) -> bool {
+    !self.appearance.hidden && self.appearance.layer_bounds.is_none_or(Bounds::is_valid)
+  }
+
+  pub fn canvas_bounds(&self) -> Bounds {
+    self.appearance.layer_bounds.unwrap_or(self.bounds)
+  }
+
+  // Обновляем один раз при смене слоёв. Геометрический центр и координаты модели
+  // остаются исходными, меняется только видимая рамка на холсте.
+  pub fn update_layer_bounds(&mut self) {
+    let appearance = &self.appearance;
+    if appearance.layers.iter().all(|layer| layer.visible) {
+      self.appearance.layer_bounds = None;
+      return;
+    }
+    let mut bounds = Bounds::empty();
+    for (index, primitive) in self.primitives.iter().enumerate() {
+      if appearance
+        .styles
+        .get(index)
+        .is_none_or(|style| appearance.style_on_visible_layers(style))
+        && let Some(local) = appearance
+          .primitive_bounds
+          .get(index)
+          .copied()
+          .or_else(|| primitive.bounds())
+      {
+        bounds.include_bounds(local);
+      }
+    }
+    for text in &appearance.texts {
+      if appearance.style_on_visible_layers(&text.style) {
+        bounds.include_bounds(text.bounds);
+      }
+    }
+    for fill in appearance
+      .fills
+      .iter()
+      .chain(&appearance.masks)
+      .chain(appearance.pattern_hatches.iter().map(|h| &h.overview))
+    {
+      if appearance.style_on_visible_layers(&fill.style) {
+        bounds.include_bounds(fill.bounds);
+      }
+    }
+    self.appearance.layer_bounds = Some(bounds);
   }
 }
 
