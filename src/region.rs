@@ -610,6 +610,7 @@ struct EndpointGraph {
 impl EndpointGraph {
   fn new(edges: &[Edge], tolerance: f64) -> Self {
     let mut positions: Vec<Point> = Vec::new();
+    let mut samples = Vec::new();
     let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
     let mut nodes = Vec::new();
     for edge in edges {
@@ -624,11 +625,20 @@ impl EndpointGraph {
           .flat_map(|x| (-1..=1).map(move |y| (key.0 + x, key.1 + y)))
           .filter_map(|k| buckets.get(&k))
           .flatten()
-          .find(|i| distance(positions[**i], p) <= tolerance)
+          .find(|i| {
+            // Точки разбиения дуги не являются исходными концами. При смене
+            // единиц соседние хорды могут оказаться короче допуска стыка.
+            if samples[**i] || edge.interior_sample[side] {
+              positions[**i] == p
+            } else {
+              distance(positions[**i], p) <= tolerance
+            }
+          })
           .copied();
         pair[side] = found.unwrap_or_else(|| {
           let i = positions.len();
           positions.push(p);
+          samples.push(edge.interior_sample[side]);
           buckets.entry(key).or_default().push(i);
           i
         });
@@ -753,6 +763,8 @@ fn boundaries(edges: &[Edge], graph: &EndpointGraph) -> Result<Vec<Boundary>, St
     let mut current = first;
     let mut indices = Vec::new();
     let mut ordered = Vec::new();
+    let mut curved_area = 0.0;
+    let mut perimeter = 0.0;
     loop {
       if visited[current] || adjacent[node].len() != 2 {
         break;
@@ -760,6 +772,13 @@ fn boundaries(edges: &[Edge], graph: &EndpointGraph) -> Result<Vec<Boundary>, St
       visited[current] = true;
       indices.push(current);
       let forward = nodes[current][0] == node;
+      let edge = edges[current];
+      curved_area += if forward {
+        edge.area_correction
+      } else {
+        -edge.area_correction
+      };
+      perimeter += edge.length;
       ordered.push(if forward {
         edges[current].shape
       } else {
@@ -771,13 +790,11 @@ fn boundaries(edges: &[Edge], graph: &EndpointGraph) -> Result<Vec<Boundary>, St
           break;
         }
         let origin = ordered[0].ends().0;
-        let mut area = 0.0;
-        let mut perimeter = 0.0;
+        let mut area = curved_area;
         let mut points = Vec::new();
         let mut approximate = indices.iter().any(|i| edges[*i].approximate);
         for (i, shape) in ordered.iter().enumerate() {
           area += shape.area_integral(origin);
-          perimeter += shape.length();
           let sampled = shape.points();
           total_points += sampled.len();
           if total_points > 2_000_000 {
@@ -964,8 +981,8 @@ fn add_slits(
           return Err(error.into());
         }
       }
-      result.slit_length += shape.length();
-      result.perimeter += shape.length();
+      result.slit_length += edges[edge].length;
+      result.perimeter += edges[edge].length;
       result.approximate |= edges[edge].approximate;
       let (a, b) = shape.ends();
       for (side, p) in [a, b].into_iter().enumerate() {

@@ -556,6 +556,90 @@ fn ellipse_manual_units_remeasure_area_and_length_without_densifying_small_curve
 }
 
 #[test]
+fn ellipse_manual_units_smaller_scale_keeps_internal_samples_separate_from_real_ends() {
+  for ratio in [0.5, 0.1] {
+    let mut item = imported(vec![ellipse(1.0, ratio, TAU)], None, Units::Meters);
+    let original = measure_region(&item, Point::default()).unwrap();
+    item.set_units_keeping_center(LengthUnit::from_dxf_code(4));
+    let metric = measure_region(&item, Point::default()).unwrap();
+    assert_eq!(analyze(&item).count(IssueKind::Intersection), 0);
+    assert!((metric.area - PI * ratio).abs() < 1e-9);
+    assert!((metric.perimeter - original.perimeter).abs() < 1e-9);
+  }
+}
+
+#[test]
+fn ellipse_manual_units_never_hide_crossings_gaps_or_collapsed_projections() {
+  use crate::region::{RegionElevation, RegionHit, pick_region};
+  let mut crossed = imported(
+    vec![
+      ellipse(1.0, 0.5, TAU),
+      EntityType::Line(Line::new(
+        Point3::new(-2.0, 0.1, 0.0),
+        Point3::new(2.0, 0.1, 0.0),
+      )),
+    ],
+    None,
+    Units::Meters,
+  );
+  crossed.set_units_keeping_center(LengthUnit::from_dxf_code(4));
+  assert!(analyze(&crossed).count(IssueKind::Intersection) >= 2);
+  assert!(measure_region(&crossed, Point::default()).is_err());
+  let mut broken = imported(vec![ellipse(1.0, 0.5, TAU - 0.05)], None, Units::Meters);
+  broken.set_units_keeping_center(LengthUnit::from_dxf_code(4));
+  assert_eq!(analyze(&broken).count(IssueKind::OpenContour), 2);
+  assert!(measure_region(&broken, Point::default()).is_err());
+  let collapsed = imported(
+    vec![EntityType::Ellipse(Ellipse {
+      major_axis: Vector::new(1.0, 0.0, 0.0),
+      minor_axis_ratio: 0.5,
+      normal: Vector::new(0.0, 1.0, 0.0),
+      ..Default::default()
+    })],
+    None,
+    Units::Unitless,
+  );
+  assert!(!matches!(
+    pick_region(
+      &collapsed,
+      Point::default(),
+      false,
+      RegionElevation::Projection
+    ),
+    Ok(Some(RegionHit::Ready(_)))
+  ));
+}
+
+#[test]
+fn ellipse_manual_units_match_a_semicircle_stretched_into_an_arc_plus_its_chord() {
+  let mut item = imported(
+    vec![
+      ellipse(1.0, 0.5, PI),
+      EntityType::Line(Line::new(
+        Point3::new(-1.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 0.0),
+      )),
+    ],
+    None,
+    Units::Unitless,
+  );
+  item.set_units_keeping_center(LengthUnit::from_dxf_code(6));
+  let region = measure_region(&item, point(0.0, 0.2)).unwrap();
+  assert!((region.area - PI * 0.25).abs() < 1e-9);
+  assert!((region.perimeter - (2.0 + 4.844224110274 / 2.0)).abs() < 1e-8);
+}
+
+#[test]
+fn ellipse_manual_units_extreme_axes_do_not_swallow_an_angular_rounding_gap() {
+  let mut item = imported(vec![ellipse(1e8, 0.8, TAU - 8e-13)], None, Units::Unitless);
+  item.set_units_keeping_center(LengthUnit::from_dxf_code(6));
+  let (points, _) = path(&item, 0);
+  assert!(distance(points[0], *points.last().unwrap()) * item.units.factor() > 0.01);
+  assert!(item.appearance.source_curves[&0].seam().is_none());
+  assert!(measure_region(&item, Point::default()).is_err());
+}
+
+#[test]
 fn ellipse_manual_units_measure_each_orientation_of_a_composite_boundary() {
   for classic in [true, false] {
     for sign in [1.0, -1.0] {
@@ -633,6 +717,60 @@ fn ellipse_full_turn_preserves_area_and_small_ellipses_use_fewer_points() {
   let small = imported(vec![ellipse(1.0, 0.5, TAU)], None, Units::Millimeters);
   assert!(path(&small, 0).0.len() <= 73);
   assert!(path(&small, 0).0.len() < path(&large, 0).0.len());
+}
+
+#[test]
+#[ignore = "Нужны два проверочных эллипса DXF_ELLIPSE_FIXTURES"]
+fn ellipse_manual_units_verify_desktop_examples() {
+  let folder = PathBuf::from(std::env::var_os("DXF_ELLIPSE_FIXTURES").unwrap());
+  for (file, code) in [("ellipse-unknown.dxf", 0), ("ellipse-m.dxf", 6)] {
+    let mut item = load_dxf(&folder.join(file)).unwrap();
+    assert_eq!(item.units.dxf_code(), code);
+    item.set_units_keeping_center(LengthUnit::from_dxf_code(6));
+    let region = measure_region(&item, Point::default()).unwrap();
+    eprintln!(
+      "{file} S = {:.12} м², P = {:.12} м, точек {}",
+      region.area,
+      region.perimeter,
+      path(&item, 0).0.len()
+    );
+    assert!((region.area - PI * 0.5).abs() < 1e-9);
+    assert!((region.perimeter - 4.844224110274).abs() < 1e-8);
+    assert!(region.approximate);
+  }
+}
+
+#[test]
+#[ignore = "Нужен локальный план DXF_HEAVY_FIXTURE"]
+fn ellipse_manual_units_heavy_plan_keeps_original_edge_count() {
+  let path = PathBuf::from(std::env::var_os("DXF_HEAVY_FIXTURE").unwrap());
+  let mut item = load_dxf(&path).unwrap();
+  let counts = |item: &DrawingItem| {
+    let edges = crate::planar::drawing_edges(item);
+    let projected = item
+      .appearance
+      .source_curves
+      .values()
+      .map(|s| s.ellipses.len())
+      .sum::<usize>();
+    let points = item
+      .primitives
+      .iter()
+      .map(|p| match p {
+        Primitive::Point(_) => 1,
+        Primitive::Path { points, .. } => points.len(),
+      })
+      .sum::<usize>();
+    (edges.values.len(), edges.limited, projected, points)
+  };
+  let original = counts(&item);
+  assert_eq!(item.primitives.len(), 113_151);
+  item.set_units_keeping_center(LengthUnit::from_dxf_code(6));
+  assert_eq!(counts(&item), original);
+  eprintln!(
+    "Участков {}, ограничение {}, эллиптических дуг {}, точек {}",
+    original.0, original.1, original.2, original.3
+  );
 }
 
 #[test]

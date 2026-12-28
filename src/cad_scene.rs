@@ -88,12 +88,24 @@ pub enum SourceNodeKind {
   Fit,
 }
 
+// Параметры дуги в координатах модели. Разбиение для показа может быть грубее
+// требуемой точности измерения, особенно после ручного выбора единиц.
+#[derive(Clone, Copy, Debug)]
+pub struct EllipseArc {
+  pub curve: usize,
+  pub major: Point,
+  pub minor: Point,
+  pub start: f64,
+  pub sweep: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct SourceCurve {
   pub kind: &'static str,
   pub handle: u64,
   pub nodes: Vec<(Point, SourceNodeKind)>,
   pub arc_segments: Vec<usize>,
+  pub ellipses: Box<[EllipseArc]>,
   pub arc_path: bool,
   pub closed: bool,
   pub ends: Option<[Point; 2]>,

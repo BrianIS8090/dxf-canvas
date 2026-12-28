@@ -6,6 +6,7 @@ use dxf::{
 };
 use thiserror::Error;
 
+use crate::cad_scene::EllipseArc;
 use crate::elevation::{Transform3, ellipse_minor_axis, positive_sweep};
 use crate::geometry::{
   Bounds, DrawingItem, LengthUnit, MeasureCurve, Point, Primitive, RoundCurve,
@@ -123,6 +124,16 @@ impl Transform2 {
       false,
     )
   }
+
+  fn ellipse_arc(self, curve: usize, start: f64, sweep: f64) -> EllipseArc {
+    EllipseArc {
+      curve,
+      major: point(self.a, self.b),
+      minor: point(self.c, self.d),
+      start,
+      sweep,
+    }
+  }
 }
 
 pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
@@ -217,6 +228,7 @@ pub(crate) fn source_curve(
   entity: &Entity,
   transform: Transform3,
   primitive: &Primitive,
+  ellipses: Vec<EllipseArc>,
 ) -> Option<crate::cad_scene::SourceCurve> {
   use crate::cad_scene::{SourceCurve, SourceNodeKind as Kind};
   let Primitive::Path { points, closed, .. } = primitive else {
@@ -229,6 +241,7 @@ pub(crate) fn source_curve(
     handle: entity.common.handle.0,
     nodes: Vec::new(),
     arc_segments: Vec::new(),
+    ellipses: ellipses.into_boxed_slice(),
     arc_path: false,
     closed: *closed,
     ends: Some([start, end]),
@@ -362,7 +375,8 @@ pub(crate) fn append_entity(
   units: LengthUnit,
   output: &mut Vec<Primitive>,
   unsupported: &mut usize,
-) {
+) -> Vec<EllipseArc> {
+  let mut ellipses = Vec::new();
   match &entity.specific {
     EntityType::Line(line) => push_path(
       output,
@@ -381,6 +395,7 @@ pub(crate) fn append_entity(
         },
         transform.in_ocs(&circle.normal).plane(circle.center.z),
         units,
+        &mut ellipses,
       );
     }
     EntityType::Arc(arc) => {
@@ -396,12 +411,13 @@ pub(crate) fn append_entity(
         },
         transform.in_ocs(&arc.normal).plane(arc.center.z),
         units,
+        &mut ellipses,
       );
     }
     EntityType::Ellipse(ellipse) => {
       let Some(minor) = ellipse_minor_axis(ellipse) else {
         *unsupported += 1;
-        return;
+        return ellipses;
       };
       let axes = Transform2::from_axes(
         transform.vector_xy(&ellipse.major_axis),
@@ -415,6 +431,7 @@ pub(crate) fn append_entity(
         ellipse.start_parameter,
         ellipse.end_parameter,
         units,
+        &mut ellipses,
       );
     }
     EntityType::LwPolyline(polyline) => {
@@ -426,11 +443,25 @@ pub(crate) fn append_entity(
       let combined = transform
         .in_ocs(&polyline.extrusion_direction)
         .plane(entity.common.elevation);
-      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined, units);
+      push_bulged_polyline(
+        output,
+        &vertices,
+        polyline.is_closed(),
+        combined,
+        units,
+        &mut ellipses,
+      );
     }
     EntityType::Polyline(polyline) => {
       let (vertices, combined) = polyline_vertices(polyline, transform);
-      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined, units);
+      push_bulged_polyline(
+        output,
+        &vertices,
+        polyline.is_closed(),
+        combined,
+        units,
+        &mut ellipses,
+      );
     }
     EntityType::Spline(spline) => {
       let points = projected_spline(spline, transform);
@@ -457,6 +488,7 @@ pub(crate) fn append_entity(
     }
     _ => *unsupported += 1,
   }
+  ellipses
 }
 
 fn push_bulged_polyline(
@@ -465,6 +497,7 @@ fn push_bulged_polyline(
   closed: bool,
   transform: Transform2,
   units: LengthUnit,
+  ellipses: &mut Vec<EllipseArc>,
 ) {
   if vertices.len() < 2 {
     if let Some((point, _)) = vertices.first() {
@@ -500,7 +533,9 @@ fn push_bulged_polyline(
       )
     } else {
       // Знак выпуклости определяет обход. Дуга полилинии может идти по часовой стрелке.
-      sample_ellipse(transform.ellipse_axes(arc), arc.start, arc.sweep, units)
+      let axes = transform.ellipse_axes(arc);
+      ellipses.push(axes.ellipse_arc(index, arc.start, arc.sweep));
+      sample_ellipse(axes, arc.start, arc.sweep, units)
     };
     // Концы берём из исходных вершин, исключая погрешность вычисления синуса и косинуса.
     segment[0] = a;
@@ -693,14 +728,19 @@ fn push_ellipse(
   start: f64,
   end: f64,
   units: LengthUnit,
+  ellipses: &mut Vec<EllipseArc>,
 ) {
   use std::f64::consts::TAU;
   let sweep = positive_sweep(start, end);
   let tolerance = crate::diagnostics::JOIN_TOLERANCE / units.factor();
   // Неполный оборот сохраняет оба конца. Стыковку в пределах допуска проверяет граф детали.
   let at = |angle: f64| axes.apply(point(angle.cos(), angle.sin()));
+  // Только численно совпадающие точки заменяем одной. Реальный зазор даже
+  // в пределах текущего допуска может стать значимым при выборе других единиц.
   let closed = (end - start).abs() == TAU
-    || ((TAU - sweep).abs() <= 1e-12 && crate::planar::distance(at(start), at(end)) <= tolerance);
+    || ((TAU - sweep).abs() <= 1e-12
+      && crate::planar::distance(at(start), at(end)) <= tolerance.min(1e-9));
+  ellipses.push(axes.ellipse_arc(0, start, sweep));
   let mut points = sample_ellipse(axes, start, sweep, units);
   *points.last_mut().unwrap() = if closed { points[0] } else { at(end) };
   push_path(output, points, closed);
@@ -726,10 +766,18 @@ fn push_round(
   curve: RoundCurve,
   transform: Transform2,
   units: LengthUnit,
+  ellipses: &mut Vec<EllipseArc>,
 ) {
   let Some(round) = transform.round(curve) else {
     let axes = transform.ellipse_axes(curve);
-    push_ellipse(output, axes, curve.start, curve.start + curve.sweep, units);
+    push_ellipse(
+      output,
+      axes,
+      curve.start,
+      curve.start + curve.sweep,
+      units,
+      ellipses,
+    );
     return;
   };
   let points = sample_parametric(

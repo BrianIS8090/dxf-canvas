@@ -1,4 +1,5 @@
 use crate::{
+  cad_scene::EllipseArc,
   geometry::{Bounds, DrawingItem, MeasureCurve, Point, Primitive, RoundCurve},
   spatial::SpatialIndex,
 };
@@ -19,6 +20,43 @@ pub struct Edge {
   pub shape: EdgeShape,
   pub primitive: usize,
   pub approximate: bool,
+  pub length: f64,
+  pub area_correction: f64,
+  pub interior_sample: [bool; 2],
+  curve: usize,
+}
+
+impl EllipseArc {
+  // Площадь между дугой и хордой равна площади соответствующего кругового
+  // сегмента, умноженной на определитель преобразования. Знак учитывает зеркало.
+  fn measure(self, segment: usize, count: usize) -> (f64, f64) {
+    let step = self.sweep / count as f64;
+    let area = cross(self.major, self.minor) * (step - step.sin()) * 0.5;
+    let start = self.start + segment as f64 * step;
+    let values = [start, start + step * 0.5, start + step].map(|t| self.speed(t));
+    (area, self.integrate_speed(start, step, values, 12))
+  }
+
+  fn speed(self, t: f64) -> f64 {
+    let (sin, cos) = t.sin_cos();
+    (self.minor.x * cos - self.major.x * sin).hypot(self.minor.y * cos - self.major.y * sin)
+  }
+
+  // Адаптивное интегрирование по Симпсону. Делим только те участки,
+  // где два полушага не подтверждают длину, полученную на целом шаге.
+  fn integrate_speed(self, t: f64, step: f64, [a, m, b]: [f64; 3], depth: u8) -> f64 {
+    let left = self.speed(t + step * 0.25);
+    let right = self.speed(t + step * 0.75);
+    let coarse = (a + 4.0 * m + b) * step.abs() / 6.0;
+    let fine = (a + 4.0 * (left + right) + 2.0 * m + b) * step.abs() / 12.0;
+    let correction = (fine - coarse) / 15.0;
+    if depth == 0 || !fine.is_finite() || correction.abs() <= 1e-10 * fine {
+      return fine + correction;
+    }
+    let half = step * 0.5;
+    self.integrate_speed(t, half, [a, left, m], depth - 1)
+      + self.integrate_speed(t + half, half, [m, right, b], depth - 1)
+  }
 }
 
 impl EdgeShape {
@@ -104,10 +142,19 @@ pub struct Edges {
 }
 
 pub fn drawing_edges(item: &DrawingItem) -> Edges {
-  drawing_edges_for(item, 0..item.primitives.len())
+  // Для поиска пересечений в общей проверке интегрирование не требуется.
+  collect_edges(item, 0..item.primitives.len(), false)
 }
 
 pub fn drawing_edges_for(item: &DrawingItem, indices: impl IntoIterator<Item = usize>) -> Edges {
+  collect_edges(item, indices, true)
+}
+
+fn collect_edges(
+  item: &DrawingItem,
+  indices: impl IntoIterator<Item = usize>,
+  measure: bool,
+) -> Edges {
   let mut result = Edges::default();
   for primitive in indices {
     if !item.appearance.primitive_diagnostic(primitive) {
@@ -116,30 +163,51 @@ pub fn drawing_edges_for(item: &DrawingItem, indices: impl IntoIterator<Item = u
     let Some(Primitive::Path { curves, .. }) = item.primitives.get(primitive) else {
       continue;
     };
-    for curve in curves {
-      let mut push = |shape: EdgeShape, approximate| {
+    for (index, curve) in curves.iter().enumerate() {
+      let mut push = |shape: EdgeShape, approximate, arc: Option<(EllipseArc, usize, usize)>| {
+        let chord = shape.length();
         if result.values.len() >= MAX_EDGES {
           result.limited = true;
-        } else if shape.bounds().is_valid()
-          && shape.length().is_finite()
-          && shape.length() > 1.0e-12
-        {
+        } else if shape.bounds().is_valid() && chord.is_finite() && chord > 1.0e-12 {
+          let interior_sample = arc.map_or([false; 2], |(_, segment, count)| {
+            [segment > 0, segment + 1 < count]
+          });
+          let (area_correction, length) = match arc {
+            Some((arc, segment, count)) if measure => arc.measure(segment, count),
+            _ => (0.0, chord),
+          };
           result.values.push(Edge {
             shape,
             primitive,
             approximate,
+            area_correction,
+            length,
+            interior_sample,
+            curve: index,
           });
         }
       };
       match curve {
-        MeasureCurve::Line { start, end } => push(EdgeShape::Line(*start, *end), false),
-        MeasureCurve::Round(arc) => push(EdgeShape::Arc(*arc), arc.approximate),
+        MeasureCurve::Line { start, end } => push(EdgeShape::Line(*start, *end), false, None),
+        MeasureCurve::Round(arc) => push(EdgeShape::Arc(*arc), arc.approximate, None),
         MeasureCurve::Polyline { points, closed } => {
-          for pair in points.windows(2) {
-            push(EdgeShape::Line(pair[0], pair[1]), true);
+          let ellipse = item
+            .appearance
+            .source_curves
+            .get(&primitive)
+            .and_then(|source| {
+              let arcs = &source.ellipses;
+              arcs
+                .binary_search_by_key(&index, |arc| arc.curve)
+                .ok()
+                .map(|i| arcs[i])
+            });
+          for (segment, pair) in points.windows(2).enumerate() {
+            let arc = ellipse.map(|arc| (arc, segment, points.len() - 1));
+            push(EdgeShape::Line(pair[0], pair[1]), true, arc);
           }
           if *closed && let (Some(a), Some(b)) = (points.last(), points.first()) {
-            push(EdgeShape::Line(*a, *b), true);
+            push(EdgeShape::Line(*a, *b), true, None);
           }
         }
       }
@@ -191,7 +259,13 @@ pub fn contacts(edges: &[Edge], tolerance: f64) -> Contacts {
         result.limited = true;
         return result;
       }
-      for kind in pair_contacts(edge.shape, edges[b].shape, tolerance) {
+      // Близкие хорды одной эллиптической дуги не продлеваем за их концы.
+      // Настоящие пересечения и вырожденные наложения проверяем и на самой дуге.
+      let same_ellipse = edge.primitive == edges[b].primitive
+        && edge.curve == edges[b].curve
+        && edge.interior_sample != [false; 2];
+      let extension = if same_ellipse { 0.0 } else { tolerance };
+      for kind in pair_contacts(edge.shape, edges[b].shape, extension) {
         if let ContactKind::Crossing(p) = kind
           && edge.shape.is_end(p, tolerance)
           && edges[b].shape.is_end(p, tolerance)
