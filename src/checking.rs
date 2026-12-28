@@ -298,6 +298,61 @@ mod tests {
     }
   }
 
+  fn manual_ellipse(ratio: f64, units: i16, crossed: bool) -> DrawingItem {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ellipse.dxf");
+    let crossing = if crossed {
+      "0\nLINE\n10\n-2\n20\n0.02\n11\n2\n21\n0.02\n"
+    } else {
+      ""
+    };
+    std::fs::write(
+      &path,
+      format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n10\n0\n20\n0\n11\n1\n21\n0\n40\n{ratio}\n\
+         41\n0\n42\n6.283185307179586\n{crossing}0\nENDSEC\n0\nEOF\n"
+      ),
+    )
+    .unwrap();
+    let mut item = crate::dxf_import::load_dxf(&path).unwrap();
+    item.set_units_keeping_center(crate::geometry::LengthUnit::from_dxf_code(units));
+    item
+  }
+
+  fn verify_ellipse_check(item: DrawingItem, expected_crossings: usize) {
+    use crate::diagnostics::IssueKind;
+    let direct = analyze(&item);
+    assert_eq!(direct.count(IssueKind::Intersection), expected_crossings);
+    assert!(!direct.limited);
+    let mut job = CheckJob::default();
+    job.request_for(CheckOptions::default(), [0]);
+    let reports = finish(&mut job, std::slice::from_ref(&item));
+    assert_eq!(reports.len(), 1);
+    let background = &reports[0];
+    assert_eq!(background.limited, direct.limited);
+    assert_eq!(
+      background.count(IssueKind::Intersection),
+      expected_crossings
+    );
+    assert_eq!(format!("{background:?}"), format!("{direct:?}"));
+  }
+
+  #[test]
+  fn background_ellipse_keeps_narrow_arc_after_manual_millimeters() {
+    verify_ellipse_check(manual_ellipse(0.1, 4, false), 0);
+  }
+
+  #[test]
+  fn background_ellipse_does_not_reach_contact_limit_after_manual_micrometers() {
+    verify_ellipse_check(manual_ellipse(0.5, 13, false), 0);
+  }
+
+  #[test]
+  fn background_ellipse_preserves_real_crossings() {
+    verify_ellipse_check(manual_ellipse(0.1, 4, true), 2);
+  }
+
   #[test]
   fn a_late_report_from_hidden_layers_is_never_published() {
     let mut items = [crate::diagnostics_tests::problem_areas()];
