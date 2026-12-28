@@ -114,6 +114,15 @@ impl Transform2 {
       approximate: curve.approximate,
     })
   }
+
+  fn ellipse_axes(self, curve: RoundCurve) -> Self {
+    Self::from_axes(
+      self.vector(point(curve.radius, 0.0)),
+      self.vector(point(0.0, curve.radius)),
+      self.apply(curve.center),
+      false,
+    )
+  }
 }
 
 pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
@@ -413,11 +422,11 @@ pub(crate) fn append_entity(
       let combined = transform
         .in_ocs(&polyline.extrusion_direction)
         .plane(entity.common.elevation);
-      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined);
+      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined, units);
     }
     EntityType::Polyline(polyline) => {
       let (vertices, combined) = polyline_vertices(polyline, transform);
-      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined);
+      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined, units);
     }
     EntityType::Spline(spline) => {
       let points = projected_spline(spline, transform);
@@ -451,6 +460,7 @@ fn push_bulged_polyline(
   vertices: &[(Point, f64)],
   closed: bool,
   transform: Transform2,
+  units: LengthUnit,
 ) {
   if vertices.len() < 2 {
     if let Some((point, _)) = vertices.first() {
@@ -464,44 +474,47 @@ fn push_bulged_polyline(
   } else {
     vertices.len() - 1
   };
-  let mut points = Vec::new();
-  let mut measure_curves = Vec::new();
+  let mut points = vec![transform.apply(vertices[0].0)];
+  let mut curves = Vec::with_capacity(segment_count);
   for index in 0..segment_count {
     let (start, bulge) = vertices[index];
     let end = vertices[(index + 1) % vertices.len()].0;
-    let mut segment = sample_bulge(start, end, bulge);
-    let curve = if bulge.abs() < 1.0e-10 {
-      MeasureCurve::Line {
-        start: transform.apply(start),
-        end: transform.apply(end),
-      }
-    } else if let Some(curve) =
-      bulge_round(start, end, bulge).and_then(|curve| transform.round(curve))
-    {
-      MeasureCurve::Round(curve)
-    } else {
-      MeasureCurve::Polyline {
-        points: segment
-          .iter()
-          .map(|point| transform.apply(*point))
-          .collect(),
-        closed: false,
-      }
+    let a = transform.apply(start);
+    let b = transform.apply(end);
+    let Some(arc) = bulge_round(start, end, bulge) else {
+      points.push(b);
+      curves.push(MeasureCurve::Line { start: a, end: b });
+      continue;
     };
-    measure_curves.push(curve);
-    if index > 0 && !segment.is_empty() {
-      segment.remove(0);
-    }
-    points.extend(segment);
+    let round = transform.round(arc);
+    let mut segment = if round.is_some() {
+      sample_parametric(
+        arc.start,
+        arc.start + arc.sweep,
+        curve_segment_count(arc.sweep),
+        |angle| transform.apply(arc.point_at(angle)),
+      )
+    } else {
+      // Знак выпуклости определяет обход. Дуга полилинии может идти по часовой стрелке.
+      sample_ellipse(transform.ellipse_axes(arc), arc.start, arc.sweep, units)
+    };
+    // Концы берём из исходных вершин, исключая погрешность вычисления синуса и косинуса.
+    segment[0] = a;
+    *segment.last_mut().unwrap() = b;
+    points.extend_from_slice(&segment[1..]);
+    curves.push(match round {
+      Some(curve) => MeasureCurve::Round(curve),
+      None => MeasureCurve::Polyline {
+        points: segment,
+        closed: false,
+      },
+    });
   }
-  push_path(
-    output,
-    points.into_iter().map(|p| transform.apply(p)).collect(),
+  output.push(Primitive::Path {
+    points,
     closed,
-  );
-  if let Some(Primitive::Path { curves, .. }) = output.last_mut() {
-    *curves = measure_curves;
-  }
+    curves,
+  });
 }
 
 pub(crate) fn bulge_round(start: Point, end: Point, bulge: f64) -> Option<RoundCurve> {
@@ -684,6 +697,14 @@ fn push_ellipse(
   let at = |angle: f64| axes.apply(point(angle.cos(), angle.sin()));
   let closed = (end - start).abs() == TAU
     || ((TAU - sweep).abs() <= 1e-12 && crate::planar::distance(at(start), at(end)) <= tolerance);
+  let mut points = sample_ellipse(axes, start, sweep, units);
+  *points.last_mut().unwrap() = if closed { points[0] } else { at(end) };
+  push_path(output, points, closed);
+}
+
+fn sample_ellipse(axes: Transform2, start: f64, sweep: f64, units: LengthUnit) -> Vec<Point> {
+  use std::f64::consts::TAU;
+  let tolerance = crate::diagnostics::JOIN_TOLERANCE / units.factor();
   // Верхняя оценка отклонения хорды от кривой — max|p''| * шаг² / 8.
   // Норма обеих осей учитывает сдвиг угла между ними при неравномерном масштабе.
   let radius = axes.a.hypot(axes.b).hypot(axes.c.hypot(axes.d));
@@ -691,9 +712,9 @@ fn push_ellipse(
     .clamp(24, 2048)
     .next_multiple_of(4);
   let segments = ((full as f64 * sweep.abs() / TAU).ceil() as usize).clamp(4, full);
-  let mut points = sample_parametric(start, start + sweep, segments, at);
-  points[segments] = if closed { points[0] } else { at(end) };
-  push_path(output, points, closed);
+  sample_parametric(start, start + sweep, segments, |angle| {
+    axes.apply(point(angle.cos(), angle.sin()))
+  })
 }
 
 fn push_round(
@@ -703,12 +724,7 @@ fn push_round(
   units: LengthUnit,
 ) {
   let Some(round) = transform.round(curve) else {
-    let axes = Transform2::from_axes(
-      transform.vector(point(curve.radius, 0.0)),
-      transform.vector(point(0.0, curve.radius)),
-      transform.apply(curve.center),
-      false,
-    );
+    let axes = transform.ellipse_axes(curve);
     push_ellipse(output, axes, curve.start, curve.start + curve.sweep, units);
     return;
   };
