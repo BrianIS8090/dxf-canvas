@@ -681,6 +681,105 @@ fn touching_closed_holes_have_one_marker_at_the_common_vertex() {
   );
 }
 
+fn touching_holes(count: usize, separate_lines: bool, slit: bool) -> DrawingItem {
+  let mut d = drawing();
+  add_square(&mut d, 0., 0., 100.);
+  for i in 0..count {
+    let a = 10. + i as f64 * 20.;
+    let b = a + 20.;
+    if separate_lines {
+      // Порядок и направление концов не должны задавать обход контура.
+      line(&mut d, (a, a), (b, a));
+      line(&mut d, (a, b), (b, b));
+      line(&mut d, (b, b), (b, a));
+      line(&mut d, (a, b), (a, a));
+    } else {
+      add_square(&mut d, a, a, 20.);
+    }
+  }
+  if slit {
+    line(&mut d, (10., 10.), (9., 10.));
+  }
+  imported(d)
+}
+
+fn assert_touches(report: &crate::diagnostics::DiagnosticReport, positions: &[f64]) {
+  let mut markers: Vec<_> = report
+    .findings
+    .iter()
+    .filter_map(|f| {
+      if f.kind == IssueKind::Intersection
+        && let Marker::Point(p) = f.marker
+      {
+        Some(p)
+      } else {
+        None
+      }
+    })
+    .collect();
+  markers.sort_by(|a, b| a.x.total_cmp(&b.x));
+  assert_eq!(
+    markers,
+    positions
+      .iter()
+      .map(|&v| Point::new(v, v))
+      .collect::<Vec<_>>()
+  );
+}
+
+#[test]
+fn touching_holes_in_a_chain_keep_both_common_vertices() {
+  let report = analyze(&touching_holes(3, false, false));
+  assert_touches(&report, &[30., 50.]);
+  assert_eq!(report.findings.len(), 2);
+}
+
+#[test]
+fn touching_holes_stay_marked_when_a_slit_starts_at_another_corner() {
+  let report = analyze(&touching_holes(2, false, true));
+  assert_touches(&report, &[30.]);
+  assert_eq!(report.count(IssueKind::OpenContour), 1);
+}
+
+#[test]
+fn touching_holes_from_individual_lines_keep_contacts_with_other_branches() {
+  let report = analyze(&touching_holes(3, true, true));
+  assert_touches(&report, &[30., 50.]);
+  assert_eq!(report.count(IssueKind::OpenContour), 1);
+}
+
+#[test]
+fn touching_holes_in_a_small_area_use_the_whole_paths_outside_the_view() {
+  let item = touching_holes(3, true, true);
+  let area = crate::spatial::neighborhood(item.world_point(Point::new(30., 30.)), 1.);
+  let report = check_area(&item, area);
+  assert_touches(&report, &[30.]);
+  assert_eq!(report.findings.len(), 1);
+  assert_eq!(report.elevation.checked, 4);
+}
+
+#[test]
+fn hidden_edge_outside_the_area_does_not_close_a_path() {
+  let mut item = touching_holes(2, true, false);
+  let area = crate::spatial::neighborhood(item.world_point(Point::new(30., 30.)), 1.);
+  item.appearance.styles[1].visible = false;
+  let report = check_area(&item, area);
+  assert_touches(&report, &[]);
+  assert_eq!(report.count(IssueKind::OpenContour), 0);
+  item.appearance.styles[1].visible = true;
+  assert_touches(&check_area(&item, area), &[30.]);
+}
+
+#[test]
+fn two_closed_paths_within_join_tolerance_do_not_touch_across_a_gap() {
+  let mut d = drawing();
+  add_square(&mut d, 10., 10., 20.);
+  add_square(&mut d, 30.005, 30., 20.);
+  let report = analyze(&imported(d));
+  assert_touches(&report, &[]);
+  assert_eq!(report.count(IssueKind::OpenContour), 0);
+}
+
 #[test]
 fn two_holes_with_a_shared_edge_have_one_duplicate_not_two_corner_contacts() {
   let mut d = drawing();

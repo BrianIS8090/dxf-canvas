@@ -165,10 +165,11 @@ impl CheckJob {
               let Some(mut item) = item else {
                 return DiagnosticReport::skipped();
               };
-              if let Some(area) = options.area {
-                restrict_area(&mut item, area);
-              }
-              let report = analyze_scoped(&item, options);
+              let outside = options
+                .area
+                .map(|area| restrict_area(&mut item, area))
+                .unwrap_or_default();
+              let report = analyze_scoped(&item, options, &outside);
               completed.fetch_add(1, Ordering::Relaxed);
               wake.request_repaint();
               report

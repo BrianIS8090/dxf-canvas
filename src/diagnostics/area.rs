@@ -1,7 +1,7 @@
 use super::{JOIN_TOLERANCE, Marker};
 use crate::{
   geometry::{Bounds, DrawingItem, MeasureCurve, Point, Primitive},
-  planar::{EdgeShape, distance, expanded, pair_contacts},
+  planar::{EdgeShape, expanded, pair_contacts},
   spatial::intersects,
 };
 
@@ -94,18 +94,18 @@ impl CheckArea {
 
 /// Меняем только видимость в копии для фоновой задачи. Сохраняем номера
 /// объектов и целые исходные кривые, в том числе стыки чуть за границей.
-pub(crate) fn restrict_area(item: &mut DrawingItem, area: Bounds) {
-  let center = item.bounds.center();
-  let near = Point::new(center.x + JOIN_TOLERANCE / item.units.factor(), center.y);
-  let padding = distance(item.world_point(center), item.world_point(near));
+pub(crate) fn restrict_area(item: &mut DrawingItem, area: Bounds) -> Vec<usize> {
+  let padding = JOIN_TOLERANCE * item.world_scale().abs() / item.units.factor();
   let adjacent = CheckArea::new(item, expanded(area, padding));
   let exact = CheckArea::new(item, area);
+  let mut outside = Vec::new();
   item
     .appearance
     .styles
     .resize_with(item.primitives.len(), Default::default);
   for index in 0..item.primitives.len() {
-    if !adjacent.primitive(item, index) {
+    if item.appearance.primitive_diagnostic(index) && !adjacent.primitive(item, index) {
+      outside.push(index);
       item.appearance.styles[index].visible = false;
     }
   }
@@ -120,4 +120,5 @@ pub(crate) fn restrict_area(item: &mut DrawingItem, area: Bounds) {
       item.appearance.elevations[index].style.visible = false;
     }
   }
+  outside
 }

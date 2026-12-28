@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 #[path = "diagnostics/area.rs"]
 pub(crate) mod area;
+#[path = "diagnostics/topology.rs"]
+mod topology;
 
 use crate::geometry::{Bounds, DrawingItem, MeasureCurve, Point, Primitive};
 
@@ -467,10 +469,14 @@ struct CurveRef<'a> {
 }
 
 pub fn analyze(item: &DrawingItem) -> DiagnosticReport {
-  analyze_scoped(item, CheckOptions::default())
+  analyze_scoped(item, CheckOptions::default(), &[])
 }
 
-pub(crate) fn analyze_scoped(item: &DrawingItem, options: CheckOptions) -> DiagnosticReport {
+pub(crate) fn analyze_scoped(
+  item: &DrawingItem,
+  options: CheckOptions,
+  outside: &[usize],
+) -> DiagnosticReport {
   let mut report = DiagnosticReport {
     profile: options.profile,
     ..Default::default()
@@ -576,6 +582,23 @@ pub(crate) fn analyze_scoped(item: &DrawingItem, options: CheckOptions) -> Diagn
     }
   }
 
+  // За рамкой используем только связность целых видимых кривых. Эти рёбра
+  // не порождают отдельные замечания и не расходуют лимит поиска пересечений.
+  let local_count = curves.len();
+  for &primitive in outside {
+    if let Primitive::Path { curves: shapes, .. } = &item.primitives[primitive] {
+      for (curve, shape) in shapes.iter().enumerate() {
+        if valid_curve(shape) && curve_ends(shape).is_some() {
+          curves.push(CurveRef {
+            shape,
+            primitive,
+            curve,
+          });
+        }
+      }
+    }
+  }
+
   let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
   let mut ends = Vec::new();
   let mut endpoint_curves = Vec::new();
@@ -589,6 +612,9 @@ pub(crate) fn analyze_scoped(item: &DrawingItem, options: CheckOptions) -> Diagn
       })
     });
     if duplicate {
+      if index >= local_count {
+        continue;
+      }
       report.add(
         IssueKind::Duplicate,
         Marker::Curve {
@@ -621,7 +647,7 @@ pub(crate) fn analyze_scoped(item: &DrawingItem, options: CheckOptions) -> Diagn
   for (index, point) in ends
     .iter()
     .enumerate()
-    .filter(|(index, _)| counts[*index] == 1)
+    .filter(|(index, _)| counts[*index] == 1 && endpoint_curves[index / 2] < local_count)
   {
     debug_assert_eq!(groups[index], index);
     // Конец прорези на середине ребра уже отмечен в точке контакта.
@@ -657,6 +683,7 @@ pub(crate) fn analyze_scoped(item: &DrawingItem, options: CheckOptions) -> Diagn
     &curves,
     &ends,
     duplicate_tolerance,
+    local_count,
   );
   for primitives in contours {
     let detail = format!(
@@ -925,69 +952,43 @@ fn separate_contours(
   curves: &[CurveRef<'_>],
   points: &[Point],
   tolerance: f64,
+  local_count: usize,
 ) -> (Vec<Vec<usize>>, Vec<Point>) {
-  let mut parents: Vec<_> = (0..endpoint_curves.len()).collect();
-  let mut first_edge = HashMap::new();
-  for (edge, ends) in groups.as_chunks::<2>().0.iter().enumerate() {
-    for node in ends {
-      // Продолжаем путь только через обычный стык двух концов.
-      // В разветвлении сохраняем независимые пути до общей вершины.
-      if counts[*node] == 2
-        && let Some(other) = first_edge.insert(*node, edge)
-      {
-        let a = root(&mut parents, edge);
-        let b = root(&mut parents, other);
-        parents[a] = b;
-      }
-    }
-  }
-  let mut components = vec![Vec::new(); endpoint_curves.len()];
-  for edge in 0..endpoint_curves.len() {
-    let component = root(&mut parents, edge);
-    components[component].push(edge);
-  }
-  let mut result = Vec::new();
-  let mut loops: HashMap<usize, Vec<Point>> = HashMap::new();
-  let mut marked = std::collections::HashSet::new();
-  let mut touches = Vec::new();
-  for edges in components.into_iter().filter(|edges| !edges.is_empty()) {
-    let mut terminals = edges
+  let mut contours = Vec::new();
+  let mut branches = Vec::new();
+  topology::visit_cycles(groups, |edges| {
+    if !edges
       .iter()
-      .flat_map(|edge| edge * 2..edge * 2 + 2)
-      .filter(|&index| counts[groups[index]] != 2);
-    if let Some(start) = terminals.next() {
-      let node = groups[start];
-      if counts[node] >= 4
-        && let Some(end) = terminals.next()
-        && groups[end] == node
-        && edges.len() > 1
-        && dist(points[start], points[end]) <= tolerance
-      {
-        let at_node = loops.entry(node).or_default();
-        if !marked.contains(&node)
-          && at_node
-            .iter()
-            .any(|&other| dist(other, points[start]) <= tolerance)
-        {
-          touches.push(points[start]);
-          marked.insert(node);
+      .any(|&edge| endpoint_curves[edge] < local_count)
+    {
+      return;
+    }
+    let mut separate = true;
+    for &edge in edges {
+      for end in [edge * 2, edge * 2 + 1] {
+        let node = groups[end];
+        separate &= counts[node] == 2;
+        if counts[node] >= 4 {
+          // Первое ребро однозначно определяет компоненту.
+          branches.push((node, edges[0], points[end]));
         }
-        at_node.push(points[start]);
       }
-      continue;
     }
-    let mut primitives: Vec<_> = edges
-      .iter()
-      .map(|edge| curves[endpoint_curves[*edge]].primitive)
-      .collect();
-    primitives.sort_unstable();
-    primitives.dedup();
-    if primitives.len() > 1 {
-      result.push(primitives);
+    // Уведомление об объединении применимо только к простой цепочке без ветвей.
+    if separate {
+      let mut primitives: Vec<_> = edges
+        .iter()
+        .map(|&edge| curves[endpoint_curves[edge]].primitive)
+        .collect();
+      primitives.sort_unstable();
+      primitives.dedup();
+      if primitives.len() > 1 {
+        contours.push(primitives);
+      }
     }
-  }
-  result.sort_unstable();
-  (result, touches)
+  });
+  contours.sort_unstable();
+  (contours, topology::contact_points(branches, tolerance))
 }
 
 fn distorted_round_contour(points: &[Point], factor: f64) -> bool {
