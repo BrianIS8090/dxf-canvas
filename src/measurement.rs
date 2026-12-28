@@ -251,8 +251,7 @@ fn search_snap(
 
 fn nearby_primitives(item: &DrawingItem, transform: ViewTransform, local: Point) -> Vec<usize> {
   if item.appearance.snap_index.matches(item.primitives.len()) {
-    let radius =
-      (SNAP_RADIUS as f64 + 0.1) / (transform.scale as f64 * item.scale).abs().max(1.0e-12);
+    let radius = (SNAP_RADIUS as f64 + 0.1) / transform.local_scale(item).abs().max(1.0e-12);
     item
       .appearance
       .snap_index
@@ -797,6 +796,58 @@ mod tests {
   }
 
   #[test]
+  fn alignment_of_rotated_inch_and_mm_squares_preserves_source_dimensions() {
+    use dxf::{
+      entities::{Entity, EntityType, Line},
+      enums::{AcadVersion, Units},
+    };
+    let square = |units, side: f64| {
+      let mut drawing = dxf::Drawing::new();
+      drawing.header.version = AcadVersion::R2000;
+      drawing.header.default_drawing_units = units;
+      let corners = [(0., 0.), (side, 0.), (side, side), (0., side)];
+      for i in 0..4 {
+        let (x, y) = corners[i];
+        let (u, v) = corners[(i + 1) % 4];
+        drawing.add_entity(Entity::new(EntityType::Line(Line::new(
+          dxf::Point::new(x, y, 0.0),
+          dxf::Point::new(u, v, 0.0),
+        ))));
+      }
+      imported(drawing)
+    };
+    let mut items = [square(Units::Inches, 1.0), square(Units::Millimeters, 25.4)];
+    let view = ViewTransform::new(15.0, Pos2::new(100.0, 500.0));
+    let dimension = Dimension::linear(0, Point::default(), Point::new(1.0, 0.0), Point::default());
+    assert_eq!(dimension.text(&items[0]), "25,4 мм");
+    items[1].offset = Point::new(45.0, 2.0);
+    for item in &mut items {
+      item.rotation = crate::geometry::Rotation::new(0.7);
+    }
+    let mut state = MeasurementState::default();
+    state.set_tool(Tool::Align);
+    for index in [0, 1] {
+      let corner = view.world_to_screen(items[index].world_point(Point::default()));
+      assert_eq!(state.align_click(&mut items, view, corner), Some(0));
+    }
+    for (a, b) in items[0]
+      .bounds
+      .corners()
+      .into_iter()
+      .zip(items[1].bounds.corners())
+    {
+      let target = items[1].world_point(b);
+      assert!(distance(items[0].world_point(a), target) < 1.0e-9);
+      assert!(distance(items[0].local_point(target), a) < 1.0e-9);
+    }
+    assert_eq!(items[0].scale, 1.0);
+    let anchor = items[0].world_point(Point::default());
+    items[0].set_scale_keeping_anchor(3.0, Point::default(), anchor);
+    assert!(distance(items[0].world_point(Point::default()), anchor) < 1.0e-9);
+    assert_eq!(dimension.text(&items[0]), "25,4 мм");
+  }
+
+  #[test]
   fn alignment_snaps_between_files_with_different_placement_and_can_undo() {
     use dxf::entities::{Circle, Entity, EntityType};
     let mut drawing = dxf::Drawing::new();
@@ -812,10 +863,7 @@ mod tests {
     items[1].offset = Point::new(90.0, -20.0);
     items[1].rotation = crate::geometry::Rotation::new(-0.9);
     items[1].scale = 2.3;
-    let view = ViewTransform {
-      scale: 4.0,
-      origin: Pos2::new(200.0, 250.0),
-    };
+    let view = ViewTransform::new(4.0, Pos2::new(200.0, 250.0));
     let source = Point::new(13.0, 11.0);
     let target = Point::new(7.0, 11.0);
     let initial = items[0].offset;
@@ -863,10 +911,7 @@ mod tests {
     let anchor_world = items[1].world_point(Point::new(28.0, 35.0));
     items[0].offset = anchor_world;
     let foot = items[1].world_point(Point::new(28.0, 0.0));
-    let view = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::new(100.0, 250.0),
-    };
+    let view = ViewTransform::new(3.0, Pos2::new(100.0, 250.0));
     let mut state = MeasurementState::default();
     state.completed.push(Dimension::linear(
       0,
@@ -911,10 +956,7 @@ mod tests {
     item.offset = Point::new(80.0, -20.0);
     item.scale = 1.8;
     item.rotation = crate::geometry::Rotation::new(0.5);
-    let view = ViewTransform {
-      scale: 4.0,
-      origin: Pos2::new(20.0, 200.0),
-    };
+    let view = ViewTransform::new(4.0, Pos2::new(20.0, 200.0));
     let start = Point::new(10.0 * 0.7_f64.cos(), 6.0 * 0.7_f64.sin());
     let target = Point::new(35.0, 10.0);
     let screen = |point| view.world_to_screen(item.world_point(point));
@@ -956,10 +998,7 @@ mod tests {
       ..Default::default()
     })));
     let item = imported(drawing);
-    let view = ViewTransform {
-      scale: 4.0,
-      origin: Pos2::ZERO,
-    };
+    let view = ViewTransform::new(4.0, Pos2::ZERO);
     let mut state = MeasurementState::default();
     state.set_tool(Tool::Angle);
     for (point, kind) in [
@@ -988,10 +1027,7 @@ mod tests {
       dxf::entities::Line::new(dxf::Point::origin(), dxf::Point::new(100.0, 0.0, 0.0)),
     )));
     let mut item = imported(drawing);
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let cursor = transform.world_to_screen(Point::new(10.0, 0.0));
     assert!(pick_round(std::slice::from_ref(&item), transform, cursor, true).is_some());
     for layer in &mut item.appearance.layers {
@@ -1052,10 +1088,7 @@ mod tests {
       let mut exhaustive = indexed.clone();
       exhaustive.appearance.snap_index = Default::default();
       for view_scale in [0.1, 1.0, 10.0] {
-        let view = ViewTransform {
-          scale: view_scale,
-          origin: Pos2::new(100.0, 300.0),
-        };
+        let view = ViewTransform::new(view_scale, Pos2::new(100.0, 300.0));
         for local in (0..150)
           .map(|i| Point::new((i % 15) as f64 * 14.0 - 8.0, (i / 15) as f64 * 16.0))
           .chain([Point::new(400.0, 300.0), Point::new(500.0, 300.0)])
@@ -1104,10 +1137,7 @@ mod tests {
       )));
     }
     let items = vec![imported(drawing)];
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let mut state = MeasurementState::default();
     state.set_tool(Tool::Linear);
     state.click(
@@ -1151,10 +1181,7 @@ mod tests {
     item.scale = 2.4;
     item.offset = Point::new(500.0, -300.0);
     let items = vec![item];
-    let transform = ViewTransform {
-      scale: 3.2,
-      origin: Pos2::new(100.0, 300.0),
-    };
+    let transform = ViewTransform::new(3.2, Pos2::new(100.0, 300.0));
     let screen = |point| transform.world_to_screen(items[0].world_point(point));
     let mut state = MeasurementState::default();
     state.set_tool(Tool::Linear);
@@ -1184,10 +1211,7 @@ mod tests {
       ),
     )));
     let items = vec![imported(drawing)];
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let mut state = MeasurementState::default();
     state.set_tool(Tool::Linear);
     state.click(
@@ -1224,10 +1248,7 @@ mod tests {
     }
     let items = vec![imported(drawing)];
     for scale in [1.0, 4.0, 20.0] {
-      let transform = ViewTransform {
-        scale,
-        origin: Pos2::ZERO,
-      };
+      let transform = ViewTransform::new(scale, Pos2::ZERO);
       let mut state = MeasurementState::default();
       state.set_tool(Tool::Linear);
       let first = transform.world_to_screen(Point::new(23.0, 0.0));
@@ -1266,10 +1287,7 @@ mod tests {
     let mut item = imported(drawing);
     item.scale = 3.0;
     item.offset = Point::new(500.0, -200.0);
-    let transform = ViewTransform {
-      scale: 1.7,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(1.7, Pos2::ZERO);
     let cursor =
       transform.world_to_screen(item.world_point(Point::new(10.0, 20.0))) + Vec2::new(3.0, 2.0);
     let snap = snap_point(&[item], transform, cursor, None).unwrap();
@@ -1290,10 +1308,7 @@ mod tests {
     ));
     let mut item = imported(drawing);
     item.scale = 3.0;
-    let transform = ViewTransform {
-      scale: 2.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(2.0, Pos2::ZERO);
     let cursor = transform.world_to_screen(item.world_point(Point::new(-42.5, 20.0)));
     let pick = pick_round(&[item], transform, cursor, true).unwrap();
     assert!(!pick.curve.approximate);
@@ -1314,10 +1329,7 @@ mod tests {
       dxf::entities::EntityType::Spline(Default::default()),
     ));
     let item = imported(drawing);
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let pick = pick_round(
       &[item],
       transform,
@@ -1342,10 +1354,7 @@ mod tests {
       },
     )));
     let item = imported(drawing);
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let cursor = transform.world_to_screen(Point::new(22.0, 20.0));
     let pick = pick_round(&[item], transform, cursor, false).unwrap();
     assert!(!pick.curve.is_full());
@@ -1378,10 +1387,7 @@ mod tests {
       }),
     ));
     let item = imported(drawing);
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let cursor = transform.world_to_screen(Point::new(5.0, -5.0));
     let pick = pick_round(&[item], transform, cursor, false).unwrap();
     assert_eq!(Dimension::round(pick, false, Point::default()).value(), 5.0);
@@ -1398,10 +1404,7 @@ mod tests {
       }),
     ));
     let item = imported(drawing);
-    let transform = ViewTransform {
-      scale: 2.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(2.0, Pos2::ZERO);
     let snap = snap_point(
       &[item],
       transform,
@@ -1423,10 +1426,7 @@ mod tests {
       ),
     )));
     let mut items = vec![imported(drawing)];
-    let transform = ViewTransform {
-      scale: 2.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(2.0, Pos2::ZERO);
     let mut state = MeasurementState::default();
     state.set_tool(Tool::Linear);
     for point in [
@@ -1505,10 +1505,7 @@ mod tests {
   #[test]
   fn circular_spline_hole_can_be_measured_with_approximation_mark() {
     let item = imported(rational_spline_drawing(1.0));
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let pick = pick_round(
       &[item],
       transform,
@@ -1523,10 +1520,7 @@ mod tests {
   #[test]
   fn slightly_oval_spline_does_not_receive_a_fabricated_diameter_or_radius() {
     let item = imported(rational_spline_drawing(1.0213363278));
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let cursor = transform.world_to_screen(Point::new(10.213363278, 0.0));
     assert!(pick_round(std::slice::from_ref(&item), transform, cursor, true).is_none());
     assert!(pick_round(&[item], transform, cursor, false).is_none());
@@ -1553,10 +1547,7 @@ mod tests {
       }),
     ));
     let item = imported(drawing);
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     assert!(
       pick_round(
         &[item],
@@ -1578,10 +1569,7 @@ mod tests {
       }),
     ));
     let items = vec![imported(drawing)];
-    let transform = ViewTransform {
-      scale: 3.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(3.0, Pos2::ZERO);
     let mut state = MeasurementState::default();
     state.set_tool(Tool::Diameter);
     state.click(
@@ -1610,10 +1598,7 @@ mod tests {
     let mut second = item.clone();
     second.offset = Point::new(300.0, 0.0);
     let items = vec![item, second];
-    let transform = ViewTransform {
-      scale: 1.0,
-      origin: Pos2::ZERO,
-    };
+    let transform = ViewTransform::new(1.0, Pos2::ZERO);
     let mut state = MeasurementState::default();
     state.set_tool(Tool::Linear);
     state.click(
