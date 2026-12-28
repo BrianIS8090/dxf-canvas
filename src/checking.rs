@@ -222,6 +222,25 @@ fn snapshot(item: &DrawingItem) -> DrawingItem {
   DrawingItem {
     rotation: item.rotation,
     appearance: Appearance {
+      // Параметры эллиптических дуг отличают внутренние хорды от настоящих стыков.
+      // Узлы привязок и списки дуг для показа остаются в исходной сцене.
+      source_curves: item
+        .appearance
+        .source_curves
+        .iter()
+        .filter(|(_, curve)| !curve.ellipses.is_empty())
+        .map(|(&index, curve)| {
+          (
+            index,
+            crate::cad_scene::SourceCurve {
+              nodes: Vec::new(),
+              arc_segments: Vec::new(),
+              ellipses: curve.ellipses.clone(),
+              ..*curve
+            },
+          )
+        })
+        .collect(),
       elevations: item.appearance.elevations.clone(),
       layers: item.appearance.layers.clone(),
       layer_isolation: item.appearance.layer_isolation.clone(),
@@ -302,7 +321,7 @@ mod tests {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("ellipse.dxf");
     let crossing = if crossed {
-      "0\nLINE\n10\n-2\n20\n0.02\n11\n2\n21\n0.02\n"
+      "0\nCIRCLE\n10\n20\n20\n0\n40\n1\n0\nLINE\n10\n-2\n20\n0.02\n11\n2\n21\n0.02\n"
     } else {
       ""
     };
@@ -310,8 +329,8 @@ mod tests {
       &path,
       format!(
         "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n\
-         0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n10\n0\n20\n0\n11\n1\n21\n0\n40\n{ratio}\n\
-         41\n0\n42\n6.283185307179586\n{crossing}0\nENDSEC\n0\nEOF\n"
+         0\nSECTION\n2\nENTITIES\n{crossing}0\nELLIPSE\n10\n0\n20\n0\n11\n1\n21\n0\n40\n{ratio}\n\
+         41\n0\n42\n6.283185307179586\n0\nENDSEC\n0\nEOF\n"
       ),
     )
     .unwrap();
@@ -351,6 +370,55 @@ mod tests {
   #[test]
   fn background_ellipse_preserves_real_crossings() {
     verify_ellipse_check(manual_ellipse(0.1, 4, true), 2);
+  }
+
+  #[test]
+  fn background_ellipse_snapshot_omits_unrelated_curves_and_display_nodes() {
+    let item = manual_ellipse(0.1, 4, true);
+    assert_eq!(item.appearance.source_curves.len(), 2);
+    let snapshot = snapshot(&item);
+    assert_eq!(snapshot.appearance.source_curves.len(), 1);
+    let kept = &snapshot.appearance.source_curves[&2];
+    assert_eq!(kept.ellipses.len(), 1);
+    assert!(kept.nodes.is_empty() && kept.arc_segments.is_empty());
+    assert!(!item.appearance.source_curves[&2].nodes.is_empty());
+  }
+
+  #[test]
+  #[ignore = "Нужен контрольный чертёж DXF_ELLIPSE_FIXTURES"]
+  fn background_ellipse_matches_desktop_example_in_micrometers() {
+    let folder = std::path::PathBuf::from(std::env::var_os("DXF_ELLIPSE_FIXTURES").unwrap());
+    let mut item = crate::dxf_import::load_dxf(&folder.join("ellipse-m.dxf")).unwrap();
+    item.set_units_keeping_center(crate::geometry::LengthUnit::from_dxf_code(13));
+    verify_ellipse_check(item, 0);
+  }
+
+  #[test]
+  #[ignore = "Нужен локальный план DXF_HEAVY_FIXTURE"]
+  fn background_ellipse_large_plan_copies_only_required_metadata() {
+    let path = std::path::PathBuf::from(std::env::var_os("DXF_HEAVY_FIXTURE").unwrap());
+    let item = crate::dxf_import::load_dxf(&path).unwrap();
+    let original = &item.appearance.source_curves;
+    let copy = snapshot(&item);
+    let selected = &copy.appearance.source_curves;
+    assert!(selected.len() < original.len());
+    assert_eq!(
+      selected.len(),
+      original.values().filter(|c| !c.ellipses.is_empty()).count()
+    );
+    for (&index, curve) in selected {
+      assert!(curve.nodes.is_empty() && curve.arc_segments.is_empty());
+      assert_eq!(curve.ellipses.len(), original[&index].ellipses.len());
+    }
+    eprintln!(
+      "Кривых в исходнике {}, в фоновой копии {}, дуг {}",
+      original.len(),
+      selected.len(),
+      selected
+        .values()
+        .map(|curve| curve.ellipses.len())
+        .sum::<usize>()
+    );
   }
 
   #[test]
