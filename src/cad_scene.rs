@@ -261,6 +261,56 @@ impl Appearance {
 }
 
 impl DrawingItem {
+  pub fn space_appearance(&self, space: usize) -> Option<&Appearance> {
+    let spaces = &self.appearance.spaces;
+    if space == spaces.active {
+      Some(&self.appearance)
+    } else {
+      spaces
+        .inactive
+        .get(space)?
+        .as_ref()
+        .map(|scene| &scene.appearance)
+    }
+  }
+
+  pub fn set_space_layers(
+    &mut self,
+    space: usize,
+    visible: &[bool],
+    isolation: Option<Vec<bool>>,
+  ) -> Result<(), String> {
+    let active = self.appearance.spaces.active == space;
+    let appearance = if active {
+      &mut self.appearance
+    } else {
+      &mut self
+        .appearance
+        .spaces
+        .inactive
+        .get_mut(space)
+        .and_then(Option::as_mut)
+        .ok_or("Не найдена вкладка для видимости слоёв")?
+        .appearance
+    };
+    if appearance.layers.len() != visible.len()
+      || isolation
+        .as_ref()
+        .is_some_and(|prior| prior.len() != visible.len())
+    {
+      return Err("Не совпадает состав слоёв вкладки".into());
+    }
+    for (layer, &shown) in appearance.layers.iter_mut().zip(visible) {
+      layer.visible = shown;
+    }
+    appearance.layer_isolation = isolation;
+    appearance.layer_bounds = None;
+    if active {
+      self.update_layer_bounds();
+    }
+    Ok(())
+  }
+
   pub fn is_visible(&self) -> bool {
     !self.appearance.hidden && self.appearance.layer_bounds.is_none_or(Bounds::is_valid)
   }

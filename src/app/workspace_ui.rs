@@ -800,13 +800,17 @@ impl DxfCanvasApp {
             ),
             |ui| {
               ui.label("Размеры рассчитаны по исходной геометрии.");
+              if !self.inactive_dimensions.is_empty() {
+                let saved: usize = self.inactive_dimensions.values().map(Vec::len).sum();
+                ui.label(format!("Размеров на других вкладках: {saved}"));
+              }
               ui.label("Масштаб детали на холсте на результат не влияет.");
               if icon_button(
                 ui,
                 Icon::Trash,
                 "Убрать все размеры…",
                 true,
-                !self.measurements.completed.is_empty(),
+                !self.measurements.completed.is_empty() || !self.inactive_dimensions.is_empty(),
                 false,
               )
               .clicked()
@@ -1505,7 +1509,7 @@ impl DxfCanvasApp {
         ui.heading(match target { ClearTarget::Canvas => "Очистить холст?", ClearTarget::Dimensions => "Убрать все размеры?" });
         ui.label(match target {
           ClearTarget::Canvas => "Файлы будут убраны с холста вместе с расстановкой и измерениями. Исходные файлы на диске останутся.",
-          ClearTarget::Dimensions => "Все размещённые размеры будут убраны. Чертежи и их расположение останутся.",
+          ClearTarget::Dimensions => "Будут убраны размеры на всех вкладках чертежей. Чертежи и их расположение останутся.",
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1521,6 +1525,7 @@ impl DxfCanvasApp {
               self.interaction = None; self.checking.cancel(); self.diagnostics.clear(); self.workspace.file_filter.clear();
               self.workspace.focus_bounds = None;
               self.measurements.clear();
+              self.inactive_dimensions.clear();
             } else {
               self.clear_dimensions();
             }

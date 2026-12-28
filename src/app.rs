@@ -28,6 +28,7 @@ const DEFAULT_LABEL_FONT_SIZE: f32 = 16.0;
 mod geometry_ui;
 mod history;
 mod origin;
+mod space_dimensions;
 mod workspace_ui;
 
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +97,7 @@ pub struct DxfCanvasApp {
   interaction: Option<CanvasInteraction>,
   label_font_size: f32,
   measurements: MeasurementState,
+  inactive_dimensions: space_dimensions::InactiveDimensions,
   diagnostics: DiagnosticsState,
   layer_filter: String,
   imports: ImportQueue,
@@ -125,6 +127,7 @@ impl DxfCanvasApp {
       interaction: None,
       label_font_size: DEFAULT_LABEL_FONT_SIZE,
       measurements: MeasurementState::default(),
+      inactive_dimensions: Default::default(),
       diagnostics: DiagnosticsState::default(),
       layer_filter: String::new(),
       imports: ImportQueue::default(),
@@ -1284,6 +1287,7 @@ mod tests {
       interaction: None,
       label_font_size: 20.0,
       measurements: MeasurementState::default(),
+      inactive_dimensions: Default::default(),
       diagnostics: DiagnosticsState::default(),
     };
     app.measurements.set_tool(Tool::Linear);

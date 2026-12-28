@@ -1,3 +1,4 @@
+use super::space_dimensions::InactiveDimensions;
 use super::*;
 use crate::measurement::Dimension;
 use std::collections::VecDeque;
@@ -48,9 +49,9 @@ struct Motion {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct FileMask {
-  hidden: Vec<bool>,
-  selected: Option<usize>,
-  layer_owner: Option<usize>,
+  pub(super) hidden: Vec<bool>,
+  pub(super) selected: Option<usize>,
+  pub(super) layer_owner: Option<usize>,
 }
 
 impl FileMask {
@@ -140,6 +141,7 @@ struct Removed {
   index: usize,
   item: DrawingItem,
   dimensions: Vec<(usize, Dimension)>,
+  inactive: InactiveDimensions,
   visibility: FileVisibility,
   checked_file: Option<usize>,
   tool: Tool,
@@ -157,7 +159,14 @@ enum Action {
   Files(FileVisibility),
   Layers(usize, LayerMask, Option<usize>),
   Dimension,
-  ClearDimensions(Vec<Dimension>),
+  ClearDimensions(Vec<Dimension>, InactiveDimensions),
+  Space {
+    index: usize,
+    previous: usize,
+    positions: Vec<usize>,
+    selected: Option<usize>,
+    layer_owner: Option<usize>,
+  },
 }
 
 #[derive(Default)]
@@ -317,10 +326,42 @@ impl DxfCanvasApp {
   pub(super) fn clear_dimensions(&mut self) {
     self.finish_motion();
     let completed = std::mem::take(&mut self.measurements.completed);
-    if !completed.is_empty() {
-      self.history.push(Action::ClearDimensions(completed));
+    let inactive = std::mem::take(&mut self.inactive_dimensions);
+    if !completed.is_empty() || !inactive.is_empty() {
+      self
+        .history
+        .push(Action::ClearDimensions(completed, inactive));
     }
     self.measurements.clear();
+  }
+
+  pub(super) fn switch_space(&mut self, index: usize, space: usize) -> Result<(), String> {
+    let previous = self
+      .items
+      .get(index)
+      .ok_or("Нет такого файла на холсте")?
+      .appearance
+      .spaces
+      .active;
+    if previous == space {
+      return Ok(());
+    }
+    self.finish_motion();
+    let selected = self.selected_item;
+    let layer_owner = self.workspace.layer_owner;
+    let positions = self.exchange_space(index, space, None)?;
+    self.history.push(Action::Space {
+      index,
+      previous,
+      positions,
+      selected,
+      layer_owner,
+    });
+    if !self.items[index].appearance.hidden {
+      self.selected_item = Some(index);
+    }
+    self.visibility_changed();
+    Ok(())
   }
 
   pub(super) fn perform_layout(&mut self, canvas_rect: Rect) {
@@ -471,15 +512,10 @@ impl DxfCanvasApp {
     self.finish_motion();
     // Размеры остальных деталей остаются на месте. Позиции удалённых нужны для
     // восстановления порядка даже при чередовании размеров нескольких файлов.
-    let dimensions = self
-      .measurements
-      .completed
-      .iter()
-      .enumerate()
-      .filter(|(_, d)| d.item == index)
-      .map(|(i, d)| (i, d.clone()))
-      .collect();
+    let dimensions = self.take_dimensions(index);
+    let inactive = self.remap_inactive_dimensions(|i| without_index(Some(i), index));
     let removed = Removed {
+      inactive,
       visibility: FileVisibility::capture(self),
       checked_file: self.diagnostics.options.file,
       item: self.items.remove(index),
@@ -536,9 +572,9 @@ impl DxfCanvasApp {
         dimension.item += 1;
       }
     }
-    for (position, dimension) in removed.dimensions {
-      self.measurements.completed.insert(position, dimension);
-    }
+    self.restore_dimensions(removed.dimensions);
+    self.remap_inactive_dimensions(|i| Some(i + usize::from(i >= index)));
+    self.inactive_dimensions.extend(removed.inactive);
     removed.visibility.apply(self);
     self.measurements.set_tool(removed.tool);
     self.refresh_checks();
@@ -610,7 +646,28 @@ impl DxfCanvasApp {
         return;
       }
       Action::Dimension => self.measurements.undo(),
-      Action::ClearDimensions(dimensions) => self.measurements.completed = dimensions,
+      Action::ClearDimensions(dimensions, inactive) => {
+        self.measurements.completed = dimensions;
+        self.inactive_dimensions = inactive;
+      }
+      Action::Space {
+        index,
+        previous,
+        positions,
+        selected,
+        layer_owner,
+      } => {
+        if let Err(error) = self.exchange_space(index, previous, Some(positions)) {
+          self
+            .errors
+            .push(format!("Не удалось вернуть вкладку чертежа. {error}"));
+          return;
+        }
+        self.selected_item = selected;
+        self.workspace.layer_owner = layer_owner;
+        self.visibility_changed();
+        return;
+      }
     }
     self.reset_targets();
     self.recalculate_world_bounds();
@@ -859,6 +916,132 @@ mod workspace_tests {
       assert!(std::time::Instant::now() < deadline);
       std::thread::sleep(std::time::Duration::from_millis(1));
     }
+  }
+
+  fn multiple_spaces() -> DxfCanvasApp {
+    let mut app = focus_test_app();
+    app.diagnostics.clear();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("совпадение.dxf");
+    std::fs::write(
+      &path,
+      concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n8\nCUT\n10\n0\n20\n0\n11\n30\n21\n20\n",
+        "0\nLINE\n8\nAUX\n10\n0\n20\n50\n11\n30\n21\n50\n",
+        "0\nCIRCLE\n8\nPAPER\n67\n1\n410\nФасад\n10\n50\n20\n50\n40\n10\n",
+        "0\nENDSEC\n0\nEOF\n",
+      ),
+    )
+    .unwrap();
+    app.items[1] = crate::dxf_import::load_dxf(&path).unwrap();
+    assert_eq!(app.items[1].appearance.spaces.items.len(), 2);
+    app.items[1].offset = Point::new(300.0, 200.0);
+    let mut third = app.items[1].clone();
+    third.path = PathBuf::from("other/совпадение.dxf");
+    third.offset = Point::new(710.0, 230.0);
+    app.items.push(third);
+    app.selected_item = Some(1);
+    app.measurements.completed.push(Dimension::linear(
+      2,
+      Point::default(),
+      Point::new(1.0, 1.0),
+      Point::new(5.0, 5.0),
+    ));
+    app
+  }
+
+  #[test]
+  fn workspace_switching_a_sheet_never_displays_model_dimensions_on_paper() {
+    let mut app = multiple_spaces();
+    app.switch_space(1, 1).unwrap();
+    assert_eq!(app.measurements.completed.len(), 1);
+    assert_eq!(app.measurements.completed[0].item, 2);
+  }
+
+  #[test]
+  fn sheet_switch_undo_preserves_model_layers_global_hiding_and_measurement_order() {
+    use crate::cad_render::LayerChange;
+    let mut app = multiple_spaces();
+    let cut = app.items[1]
+      .appearance
+      .layers
+      .iter()
+      .position(|l| l.name == "CUT")
+      .unwrap();
+    app.change_layers(1, LayerChange::Isolate(cut));
+    let visibility = LayerMask::capture(&app.items[1]);
+    let dimensions = format!("{:?}", app.measurements.completed);
+    app.change_files(FileChange::Hide(1));
+    assert!(app.switch_space(1, 8).is_err());
+    assert_eq!(format!("{:?}", app.measurements.completed), dimensions);
+    app.switch_space(1, 1).unwrap();
+    assert!(app.items[1].appearance.hidden);
+    assert!(app.items[1].appearance.layer_isolation.is_none());
+    assert_eq!(app.dimensions_for_space(1, 0).count(), 1);
+    assert_eq!(app.dimensions_for_space(1, 1).count(), 0);
+    assert_eq!(app.dimensions_for_space(2, 0).count(), 1);
+    assert!(app.visible_selection().is_none());
+    app.undo_active_tool();
+    assert!(app.items[1].appearance.hidden);
+    assert_eq!(app.items[1].appearance.spaces.active, 0);
+    assert!(visibility == LayerMask::capture(&app.items[1]));
+    assert_eq!(format!("{:?}", app.measurements.completed), dimensions);
+    app.undo_active_tool();
+    assert_eq!(app.selected_item, Some(1));
+    assert!(app.items[1].is_visible());
+    app.undo_active_tool();
+    assert!(app.items[1].appearance.layer_isolation.is_none());
+  }
+
+  #[test]
+  fn inactive_dimensions_and_layers_follow_their_file_after_removal_restore_and_clear() {
+    let mut app = multiple_spaces();
+    let paper_dimension = Dimension::linear(
+      999,
+      Point::default(),
+      Point::new(11.0, 0.0),
+      Point::new(5.0, 4.0),
+    );
+    app
+      .set_space_dimensions(1, 1, vec![paper_dimension])
+      .unwrap();
+    let layers = &app.items[1].space_appearance(1).unwrap().layers;
+    let flags: Vec<_> = layers.iter().map(|l| l.name == "PAPER").collect();
+    assert!(flags.contains(&true));
+    assert!(app.items[1].set_space_layers(1, &[], None).is_err());
+    app.items[1]
+      .set_space_layers(1, &flags, Some(vec![true; flags.len()]))
+      .unwrap();
+    app.switch_space(2, 1).unwrap();
+    app.remove_item(0);
+    assert_eq!(app.dimensions_for_space(0, 1).next().unwrap().value(), 11.0);
+    assert_eq!(app.dimensions_for_space(1, 0).next().unwrap().item, 1);
+    app.remove_item(0);
+    assert_eq!(app.dimensions_for_space(0, 1).count(), 0);
+    assert_eq!(app.dimensions_for_space(0, 0).count(), 1);
+    app.undo_active_tool();
+    app.undo_active_tool();
+    assert_eq!(app.dimensions_for_space(1, 1).next().unwrap().item, 1);
+    assert_eq!(app.dimensions_for_space(2, 0).next().unwrap().item, 2);
+    app.switch_space(1, 1).unwrap();
+    assert_eq!(app.measurements.completed.len(), 1);
+    assert_eq!(app.measurements.completed[0].value(), 11.0);
+    assert_eq!(app.measurements.completed[0].item, 1);
+    assert_eq!(
+      app.items[1].appearance.layer_isolation.as_deref(),
+      Some(vec![true; flags.len()].as_slice())
+    );
+    assert_eq!(LayerMask::capture(&app.items[1]).visible, flags);
+    app.clear_dimensions();
+    assert!(app.measurements.completed.is_empty());
+    assert!(app.inactive_dimensions.is_empty());
+    app.undo_active_tool();
+    app.undo_active_tool();
+    assert_eq!(app.dimensions_for_space(1, 1).next().unwrap().value(), 11.0);
+    assert_eq!(app.dimensions_for_space(1, 0).next().unwrap().value(), 10.0);
+    assert_eq!(app.dimensions_for_space(2, 0).next().unwrap().item, 2);
   }
 
   #[test]
