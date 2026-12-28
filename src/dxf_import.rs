@@ -114,6 +114,15 @@ impl Transform2 {
       approximate: curve.approximate,
     })
   }
+
+  fn ellipse_axes(self, curve: RoundCurve) -> Self {
+    Self::from_axes(
+      self.vector(point(curve.radius, 0.0)),
+      self.vector(point(0.0, curve.radius)),
+      self.apply(curve.center),
+      false,
+    )
+  }
 }
 
 pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
@@ -417,11 +426,11 @@ pub(crate) fn append_entity(
       let combined = transform
         .in_ocs(&polyline.extrusion_direction)
         .plane(entity.common.elevation);
-      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined);
+      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined, units);
     }
     EntityType::Polyline(polyline) => {
       let (vertices, combined) = polyline_vertices(polyline, transform);
-      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined);
+      push_bulged_polyline(output, &vertices, polyline.is_closed(), combined, units);
     }
     EntityType::Spline(spline) => {
       let points = projected_spline(spline, transform);
@@ -455,6 +464,7 @@ fn push_bulged_polyline(
   vertices: &[(Point, f64)],
   closed: bool,
   transform: Transform2,
+  units: LengthUnit,
 ) {
   if vertices.len() < 2 {
     if let Some((point, _)) = vertices.first() {
@@ -468,44 +478,47 @@ fn push_bulged_polyline(
   } else {
     vertices.len() - 1
   };
-  let mut points = Vec::new();
-  let mut measure_curves = Vec::new();
+  let mut points = vec![transform.apply(vertices[0].0)];
+  let mut curves = Vec::with_capacity(segment_count);
   for index in 0..segment_count {
     let (start, bulge) = vertices[index];
     let end = vertices[(index + 1) % vertices.len()].0;
-    let mut segment = sample_bulge(start, end, bulge);
-    let curve = if bulge.abs() < 1.0e-10 {
-      MeasureCurve::Line {
-        start: transform.apply(start),
-        end: transform.apply(end),
-      }
-    } else if let Some(curve) =
-      bulge_round(start, end, bulge).and_then(|curve| transform.round(curve))
-    {
-      MeasureCurve::Round(curve)
-    } else {
-      MeasureCurve::Polyline {
-        points: segment
-          .iter()
-          .map(|point| transform.apply(*point))
-          .collect(),
-        closed: false,
-      }
+    let a = transform.apply(start);
+    let b = transform.apply(end);
+    let Some(arc) = bulge_round(start, end, bulge) else {
+      points.push(b);
+      curves.push(MeasureCurve::Line { start: a, end: b });
+      continue;
     };
-    measure_curves.push(curve);
-    if index > 0 && !segment.is_empty() {
-      segment.remove(0);
-    }
-    points.extend(segment);
+    let round = transform.round(arc);
+    let mut segment = if round.is_some() {
+      sample_parametric(
+        arc.start,
+        arc.start + arc.sweep,
+        curve_segment_count(arc.sweep),
+        |angle| transform.apply(arc.point_at(angle)),
+      )
+    } else {
+      // Знак выпуклости определяет обход. Дуга полилинии может идти по часовой стрелке.
+      sample_ellipse(transform.ellipse_axes(arc), arc.start, arc.sweep, units)
+    };
+    // Концы берём из исходных вершин, исключая погрешность вычисления синуса и косинуса.
+    segment[0] = a;
+    *segment.last_mut().unwrap() = b;
+    points.extend_from_slice(&segment[1..]);
+    curves.push(match round {
+      Some(curve) => MeasureCurve::Round(curve),
+      None => MeasureCurve::Polyline {
+        points: segment,
+        closed: false,
+      },
+    });
   }
-  push_path(
-    output,
-    points.into_iter().map(|p| transform.apply(p)).collect(),
+  output.push(Primitive::Path {
+    points,
     closed,
-  );
-  if let Some(Primitive::Path { curves, .. }) = output.last_mut() {
-    *curves = measure_curves;
-  }
+    curves,
+  });
 }
 
 pub(crate) fn bulge_round(start: Point, end: Point, bulge: f64) -> Option<RoundCurve> {
@@ -688,6 +701,14 @@ fn push_ellipse(
   let at = |angle: f64| axes.apply(point(angle.cos(), angle.sin()));
   let closed = (end - start).abs() == TAU
     || ((TAU - sweep).abs() <= 1e-12 && crate::planar::distance(at(start), at(end)) <= tolerance);
+  let mut points = sample_ellipse(axes, start, sweep, units);
+  *points.last_mut().unwrap() = if closed { points[0] } else { at(end) };
+  push_path(output, points, closed);
+}
+
+fn sample_ellipse(axes: Transform2, start: f64, sweep: f64, units: LengthUnit) -> Vec<Point> {
+  use std::f64::consts::TAU;
+  let tolerance = crate::diagnostics::JOIN_TOLERANCE / units.factor();
   // Верхняя оценка отклонения хорды от кривой — max|p''| * шаг² / 8.
   // Норма обеих осей учитывает сдвиг угла между ними при неравномерном масштабе.
   let radius = axes.a.hypot(axes.b).hypot(axes.c.hypot(axes.d));
@@ -695,9 +716,9 @@ fn push_ellipse(
     .clamp(24, 2048)
     .next_multiple_of(4);
   let segments = ((full as f64 * sweep.abs() / TAU).ceil() as usize).clamp(4, full);
-  let mut points = sample_parametric(start, start + sweep, segments, at);
-  points[segments] = if closed { points[0] } else { at(end) };
-  push_path(output, points, closed);
+  sample_parametric(start, start + sweep, segments, |angle| {
+    axes.apply(point(angle.cos(), angle.sin()))
+  })
 }
 
 fn push_round(
@@ -707,12 +728,7 @@ fn push_round(
   units: LengthUnit,
 ) {
   let Some(round) = transform.round(curve) else {
-    let axes = Transform2::from_axes(
-      transform.vector(point(curve.radius, 0.0)),
-      transform.vector(point(0.0, curve.radius)),
-      transform.apply(curve.center),
-      false,
-    );
+    let axes = transform.ellipse_axes(curve);
     push_ellipse(output, axes, curve.start, curve.start + curve.sweep, units);
     return;
   };
@@ -879,6 +895,47 @@ mod tests {
   }
 
   #[test]
+  #[ignore = "Нужен DXF_ARCHIVE_FILES с путями к сохранённым DXF после преобразования DWG"]
+  fn archived_dxf_space_totals() {
+    let files: Vec<PathBuf> =
+      serde_json::from_str(&std::env::var("DXF_ARCHIVE_FILES").unwrap()).unwrap();
+    assert!(!files.is_empty());
+    for (number, file) in files.iter().enumerate() {
+      let mut item = load_dxf(file).unwrap();
+      let mut total = [0; 6];
+      for index in 0..item.appearance.spaces.items.len() {
+        let tab = &item.appearance.spaces.items[index];
+        let mut values = [0, 0, 0, 0, 0, tab.unsupported_entities];
+        for warning in &tab.warnings {
+          if warning.contains("Не отображается")
+            || warning.contains("блок")
+            || warning.contains("противоречия")
+          {
+            println!("Файл {} вкладка {index} — {warning}", number + 1);
+          }
+        }
+        if tab.available {
+          crate::cad_scene::select_space(&mut item, index).unwrap();
+          assert_eq!(item.unsupported_entities, values[5]);
+          assert_eq!(item.appearance.styles.len(), item.primitives.len());
+          values[..5].copy_from_slice(&[
+            item.primitives.len(),
+            item.appearance.texts.len(),
+            item.appearance.fills.len(),
+            item.appearance.masks.len(),
+            item.appearance.pattern_hatches.len(),
+          ]);
+        }
+        for (sum, value) in total.iter_mut().zip(values) {
+          *sum += value;
+        }
+        println!("Файл {} вкладка {index} — {values:?}", number + 1);
+      }
+      println!("Файл {} всего — {total:?}", number + 1);
+    }
+  }
+
+  #[test]
   #[ignore = "Нужна локальная папка примеров DXF_AUDIT_FIXTURES"]
   fn audit_model_and_layer_pairs() {
     let base = PathBuf::from(std::env::var_os("DXF_AUDIT_FIXTURES").unwrap());
@@ -990,6 +1047,127 @@ mod tests {
     "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n5\n10\n0\n20\n5\n",
     "97\n0\n75\n0\n76\n1\n98\n0\n",
   );
+
+  const DIMENSION_GRAPHICS: &str = concat!(
+    "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nTick\n70\n0\n10\n0\n20\n0\n",
+    "0\nPOINT\n8\n0\n10\n1\n20\n2\n30\n5\n0\nENDBLK\n",
+    "0\nBLOCK\n2\n*D1\n70\n1\n10\n0\n20\n0\n",
+    "0\nLINE\n8\n0\n62\n0\n370\n-2\n10\n0\n20\n0\n11\n100\n21\n0\n",
+    "0\nCIRCLE\n8\n0\n10\n50\n20\n50\n40\n10\n",
+    "0\nARC\n8\n0\n10\n50\n20\n50\n40\n30\n50\n0\n51\n90\n",
+    "0\nINSERT\n8\n0\n2\ntick\n10\n15\n20\n20\n",
+    "0\nMTEXT\n8\n0\n40\n2.5\n10\n50\n20\n6\n1\n90°\n0\nENDBLK\n",
+    "0\nBLOCK\n2\n*D2\n70\n1\n10\n0\n20\n0\n",
+    "0\nLINE\n8\n0\n10\n0\n20\n5\n11\n40\n21\n5\n",
+    "0\nMTEXT\n8\n0\n40\n2.5\n10\n20\n20\n7\n1\n40\n0\nENDBLK\n",
+    "0\nBLOCK\n2\n*D3\n70\n1\n10\n0\n20\n0\n0\nENDBLK\n",
+  );
+  const ANGULAR: &str =
+    "100\nAcDbDimension\n2\n*d1\n10\n700\n20\n500\n70\n34\n100\nAcDb2LineAngularDimension\n";
+  const ALIGNED: &str = "100\nAcDbDimension\n2\n*D2\n70\n33\n100\nAcDbAlignedDimension\n";
+
+  #[test]
+  fn dimension_saved_block_keeps_angular_geometry_style_and_sheet_once() {
+    let blocks = format!("{DIMENSION_GRAPHICS}0\nENDSEC\n");
+    let entities = format!(
+      "{SQUARE}0\nDIMENSION\n5\nA1\n100\nAcDbEntity\n8\nРазмеры\n420\n16711680\n370\n35\n{ANGULAR}0\nDIMENSION\n5\nA2\n67\n1\n410\nВид\n60\n1\n{ANGULAR}0\nDIMENSION\n5\nA3\n67\n1\n410\nВид\n{ALIGNED}"
+    );
+    let mut item = sample(&blocks, &entities, "").unwrap();
+    assert_eq!(
+      item.unsupported_entities, 0,
+      "{:?}",
+      item.appearance.warnings
+    );
+    assert_eq!(item.primitives.len(), 5);
+    assert_eq!(item.appearance.texts.len(), 1);
+    assert_eq!(item.appearance.texts[0].text, "90°");
+    assert_eq!(item.appearance.texts[0].origin, Point::new(50.0, 6.0));
+    assert_eq!(item.appearance.elevations.len(), 1);
+    assert_eq!(item.appearance.source_curves.len(), 1);
+    assert!(
+      item.appearance.styles[1..]
+        .iter()
+        .all(|style| !style.diagnostic)
+    );
+    let line = &item.appearance.styles[1];
+    assert_eq!(line.color, eframe::egui::Color32::RED);
+    assert_eq!(line.line_weight, 0.35);
+    let layer = line.layer;
+    assert_eq!(item.appearance.layers[layer].name, "Размеры");
+    check_square(&item, 0.0);
+    assert!(crate::diagnostics::analyze(&item).findings.is_empty());
+    item.appearance.layers[layer].visible = false;
+    assert!((1..5).all(|i| !item.appearance.primitive_visible(i)));
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.unsupported_entities, 0);
+    assert_eq!(item.primitives.len(), 5);
+    assert_eq!(item.appearance.texts.len(), 2);
+    assert!((0..4).all(|i| !item.appearance.primitive_visible(i)));
+    assert!(item.appearance.primitive_visible(4));
+    assert_eq!(item.appearance.texts[1].text, "40");
+  }
+
+  #[test]
+  fn dimension_saved_block_does_not_consume_following_anonymous_dimension() {
+    let blocks = format!(
+      "{DIMENSION_GRAPHICS}0\nBLOCK\n2\nGroup\n70\n0\n10\n0\n20\n0\n0\nDIMENSION\n8\nУгол\n{ANGULAR}0\nDIMENSION\n8\nДлина\n{ALIGNED}0\nENDBLK\n0\nENDSEC\n"
+    );
+    let mut item = sample(
+      &blocks,
+      concat!(
+        "0\nINSERT\n2\nGroup\n10\n200\n20\n100\n41\n2\n42\n3\n50\n90\n",
+        "0\nINSERT\n2\nGroup\n8\nНаклон\n210\n0\n220\n0.6\n230\n0.8\n",
+      ),
+      "",
+    )
+    .unwrap();
+    assert_eq!(
+      item.unsupported_entities, 0,
+      "{:?}",
+      item.appearance.warnings
+    );
+    assert_eq!(item.primitives.len(), 10);
+    assert_eq!(item.appearance.texts.len(), 4);
+    for (i, (label, name)) in [("90°", "Угол"), ("40", "Длина")].into_iter().enumerate() {
+      let text = &item.appearance.texts[i];
+      assert_eq!(text.text, label);
+      assert_eq!(item.appearance.layers[text.style.layer].name, name);
+    }
+    let Primitive::Point(point) = &item.primitives[3] else {
+      panic!("Нет точки засечки")
+    };
+    assert!((point.x - 134.0).abs() < 1e-8 && (point.y - 132.0).abs() < 1e-8);
+    let Primitive::Point(projected) = &item.primitives[8] else {
+      panic!("Нет наклонной засечки")
+    };
+    // Точка (16, 22, 5) после наклона имеет Y = −0,8 × 22 + 0,6 × 5.
+    assert!((projected.x + 16.0).abs() < 1e-8 && (projected.y + 14.6).abs() < 1e-8);
+    let layer = item
+      .appearance
+      .layers
+      .iter_mut()
+      .find(|l| l.name == "Наклон")
+      .unwrap();
+    layer.visible = false;
+    assert!((0..5).all(|i| item.appearance.primitive_visible(i)));
+    assert!((5..10).all(|i| !item.appearance.primitive_visible(i)));
+    assert!(!item.appearance.visible(&item.appearance.texts[2].style));
+  }
+
+  #[test]
+  fn dimension_saved_block_missing_or_empty_is_not_silently_skipped() {
+    let blocks = format!("{DIMENSION_GRAPHICS}0\nENDSEC\n");
+    for dim in [
+      ANGULAR.replace("*d1", "*D4"),
+      ANGULAR.replace("2\n*d1\n", ""),
+      ALIGNED.replace("*D2", "*D3"),
+    ] {
+      let item = sample(&blocks, &format!("{SQUARE}0\nDIMENSION\n{dim}"), "").unwrap();
+      assert_eq!(item.unsupported_entities, 1, "{dim}");
+      assert!(item.appearance.warnings.iter().any(|w| w.contains("блок")));
+      assert!(crate::region::measure_region(&item, Point::new(15.0, 25.0)).is_err());
+    }
+  }
 
   #[test]
   fn elevation_hatch_text_and_polyline_share_the_same_inclined_plane() {

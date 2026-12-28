@@ -218,8 +218,20 @@ mod tests {
 
   #[test]
   fn workspace_slider_drag_is_one_undo_step() {
-    let mut app = super::super::tests::focus_test_app();
+    check_slider_drag(super::super::tests::focus_test_app());
+  }
+
+  #[test]
+  fn workspace_slider_preserves_pivot_with_distant_hidden_geometry() {
+    check_slider_drag(super::super::visibility_tests::distant_hidden_app());
+  }
+
+  fn check_slider_drag(mut app: DxfCanvasApp) {
     app.diagnostics.clear();
+    let pivot = app.items[0].canvas_bounds().center();
+    let original = app.items[0].world_point(pivot);
+    let offset = app.items[0].offset;
+    let dimensions = app.measurements.completed.len();
     app.measurements.set_tool(Tool::Select);
     let context = egui::Context::default();
     configure_fonts_and_style(&context);
@@ -252,9 +264,36 @@ mod tests {
     }
     let _ = frame(&mut app, &context, 1280.0, vec![button(pos, false)]);
     assert!(app.items[0].scale > 1.0);
+    assert!(distance(app.items[0].world_point(pivot), original) < 1e-8);
     click_label(&mut app, &context, 1280.0, "Отменить");
     assert_eq!(app.items[0].scale, 1.0);
-    assert_eq!(app.measurements.completed.len(), 1);
+    assert_eq!(app.items[0].offset, offset);
+    assert_eq!(app.measurements.completed.len(), dimensions);
+  }
+
+  #[test]
+  fn workspace_buttons_preserve_visible_center_even_after_rotation() {
+    let mut app = super::super::visibility_tests::distant_hidden_app();
+    app.items[0].rotation = crate::geometry::Rotation::new(0.47);
+    let rotation = app.items[0].rotation.radians();
+    let center = app.items[0].canvas_bounds().center();
+    let original = app.items[0].world_point(center);
+    let offset = app.items[0].offset;
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    for label in ["Увеличить деталь", "100%", "Уменьшить деталь"] {
+      click_label(&mut app, &context, 1280.0, label);
+      assert!(distance(app.items[0].world_point(center), original) < 1e-8);
+      assert!(distance(app.items[0].local_point(original), center) < 1e-8);
+      assert_eq!(app.items[0].rotation.radians(), rotation);
+      assert_eq!(app.items[0].bounds.max.y, 1_000_000.0);
+    }
+    assert!(app.items[0].scale < 1.0);
+    for _ in 0..3 {
+      click_label(&mut app, &context, 1280.0, "Отменить");
+    }
+    assert_eq!(app.items[0].scale, 1.0);
+    assert_eq!(app.items[0].offset, offset);
   }
 
   #[test]
@@ -853,7 +892,7 @@ impl DxfCanvasApp {
         });
         if self.measurements.tool == Tool::Region {
           ui.separator();
-          region_mode_controls(ui, &mut self.measurements);
+          region_mode_controls(ui, &mut self.measurements, &self.items);
         }
       });
   }
@@ -1188,7 +1227,9 @@ impl DxfCanvasApp {
     }
     if let Some((index, scale, slider)) = scale_change {
       self.begin_motion(index, history::Gesture::Slider);
-      self.items[index].scale = scale;
+      let item = &mut self.items[index];
+      let center = item.canvas_bounds().center();
+      item.set_scale_keeping_anchor(scale, center, item.world_point(center));
       self.update_motion();
       if !slider {
         self.finish_motion();

@@ -238,10 +238,15 @@ impl Appearance {
         .layers
         .get(style.layer)
         .is_none_or(|layer| layer.visible)
-      && style
-        .parent_layers
-        .iter()
-        .all(|index| self.layers.get(*index).is_none_or(|layer| layer.visible))
+      && style.parent_layers.iter().all(|&index| {
+        // Изоляция скрывает собственные объекты родительского слоя, но оставляет
+        // доступ к содержимому вставок, видимых до изоляции.
+        self
+          .layer_isolation
+          .as_ref()
+          .and_then(|previous| previous.get(index).copied())
+          .unwrap_or_else(|| self.layers.get(index).is_none_or(|layer| layer.visible))
+      })
   }
 
   pub fn primitive_visible(&self, index: usize) -> bool {
@@ -326,7 +331,7 @@ impl DrawingItem {
   // остаются исходными, меняется только видимая рамка на холсте.
   pub fn update_layer_bounds(&mut self) {
     let appearance = &self.appearance;
-    if appearance.layers.iter().all(|layer| layer.visible) {
+    if appearance.layer_isolation.is_none() && appearance.layers.iter().all(|layer| layer.visible) {
       self.appearance.layer_bounds = None;
       return;
     }

@@ -231,6 +231,114 @@ fn elevation_tilt_compensated_by_scaling_does_not_create_a_flat_hole() {
 }
 
 #[test]
+fn ellipse_from_polyline_arcs_preserves_area_direction_and_original_vertices() {
+  for classic in [false, true] {
+    for sign in [-1.0, 1.0] {
+      for (units, radius, scale) in [
+        (Units::Millimeters, 500.0, 2.0),
+        (Units::Inches, 500.0 / 25.4, -2.0),
+      ] {
+        let insert = Insert {
+          name: "Halves".into(),
+          x_scale_factor: scale,
+          ..Default::default()
+        };
+        let item = imported(polyline_halves(classic, sign, radius), Some(insert), units);
+        let result = measure_region(&item, Point::default()).unwrap();
+        let area = result.area * item.units.factor().powi(2);
+        assert!(
+          (area / (PI * 1000.0 * 500.0) - 1.0).abs() <= 0.0001,
+          "S = {area}"
+        );
+        assert!(result.approximate);
+        for index in 0..2 {
+          let (points, curves) = path(&item, index);
+          let [
+            MeasureCurve::Polyline {
+              points: measured,
+              closed: false,
+            },
+          ] = curves
+          else {
+            panic!("Ожидалась проекция дуги полилинии");
+          };
+          assert_eq!(points, measured);
+          let source = &item.appearance.source_curves[&index];
+          assert_eq!(source.nodes.len(), 2);
+          assert_eq!(source.arc_segments, [0]);
+          assert_eq!(points.first(), Some(&source.nodes[0].0));
+          assert_eq!(points.last(), Some(&source.nodes[1].0));
+          assert_eq!(points.len(), 373);
+          let side = if index == 0 { -1.0 } else { 1.0 };
+          near(points[0], point(side * scale * radius, 0.0));
+          near(points[points.len() / 2], point(0.0, side * sign * radius));
+        }
+      }
+    }
+  }
+}
+
+fn polyline_halves(classic: bool, sign: f64, radius: f64) -> Vec<EntityType> {
+  [-radius, radius]
+    .into_iter()
+    .map(|x| {
+      let vertices = [(x, sign), (-x, 0.0)];
+      if classic {
+        let mut drawing = Drawing::new();
+        let mut poly = dxf::entities::Polyline::default();
+        for (x, bulge) in vertices {
+          poly.add_vertex(
+            &mut drawing,
+            dxf::entities::Vertex {
+              location: Point3::new(x, 0.0, 0.0),
+              bulge,
+              ..Default::default()
+            },
+          );
+        }
+        EntityType::Polyline(poly)
+      } else {
+        EntityType::LwPolyline(dxf::entities::LwPolyline {
+          vertices: vertices
+            .into_iter()
+            .map(|(x, bulge)| dxf::LwPolylineVertex {
+              x,
+              bulge,
+              ..Default::default()
+            })
+            .collect(),
+          ..Default::default()
+        })
+      }
+    })
+    .collect()
+}
+
+#[test]
+fn planar_polyline_arcs_stay_exact_with_normal_display_sampling() {
+  for classic in [false, true] {
+    for sign in [-1.0, 1.0] {
+      let item = imported(
+        polyline_halves(classic, sign, 500.0),
+        None,
+        Units::Millimeters,
+      );
+      let result = measure_region(&item, Point::default()).unwrap();
+      assert!((result.area - PI * 500.0 * 500.0).abs() < 1e-6);
+      assert!(!result.approximate);
+      let (points, curves) = path(&item, 0);
+      let [MeasureCurve::Round(arc)] = curves else {
+        panic!()
+      };
+      assert_eq!(arc.sweep, sign * PI);
+      assert_eq!(points.len(), 37);
+      assert_eq!(points[0], point(-500.0, 0.0));
+      assert_eq!(points[36], point(500.0, 0.0));
+    }
+  }
+}
+
+#[test]
 fn ellipse_from_nonuniform_circle_has_the_same_area_accuracy() {
   let insert = Insert {
     name: "Projected".into(),

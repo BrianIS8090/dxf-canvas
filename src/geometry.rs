@@ -360,6 +360,10 @@ impl DrawingItem {
 
   pub fn set_scale_keeping_anchor(&mut self, scale: f64, local_anchor: Point, world_anchor: Point) {
     self.scale = scale;
+    self.restore_anchor(local_anchor, world_anchor);
+  }
+
+  pub fn restore_anchor(&mut self, local_anchor: Point, world_anchor: Point) {
     let moved_anchor = self.world_point(local_anchor);
     self.offset.x += world_anchor.x - moved_anchor.x;
     self.offset.y += world_anchor.y - moved_anchor.y;

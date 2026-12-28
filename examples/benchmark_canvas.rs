@@ -29,6 +29,8 @@ mod planar;
 mod raw_dxf;
 #[path = "../src/region.rs"]
 mod region;
+#[path = "../src/source_stamp.rs"]
+mod source_stamp;
 #[path = "../src/spatial.rs"]
 mod spatial;
 #[path = "../src/theme.rs"]

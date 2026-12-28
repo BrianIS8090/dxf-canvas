@@ -2,9 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
   geometry::{Bounds, DrawingItem, Point, Primitive},
-  planar::{
-    ContactKind, Contacts, Edge, EdgeShape, contacts, distance, drawing_edges, drawing_edges_for,
-  },
+  planar::{ContactKind, Contacts, Edge, EdgeShape, contacts, distance, drawing_edges_for},
   spatial::SpatialIndex,
 };
 
@@ -44,19 +42,214 @@ struct Boundary {
   approximate: bool,
 }
 
+pub enum RegionHit {
+  Ready(std::sync::Arc<RegionMeasurement>),
+  Choose(ElevationChoices),
+}
+
+#[derive(Default)]
+pub struct ElevationChoices {
+  pub levels: Vec<f64>,
+  pub varying: bool,
+}
+
+impl ElevationChoices {
+  fn for_primitives(item: &DrawingItem, indices: impl IntoIterator<Item = usize>) -> Self {
+    let tolerance = crate::elevation::TOLERANCE_MM / item.units.factor();
+    let mut ranges = Vec::new();
+    let mut result = Self::default();
+    for i in indices {
+      match height(item, i) {
+        Some((min, max)) if max - min <= tolerance => ranges.push((min, max)),
+        _ => result.varying = true,
+      }
+    }
+    ranges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    for (min, max) in ranges {
+      if result
+        .levels
+        .last()
+        .is_none_or(|start| max - start > tolerance)
+      {
+        result.levels.push(min);
+      }
+    }
+    result
+  }
+
+  fn needs_choice(&self) -> bool {
+    self.varying || self.levels.len() > 1
+  }
+}
+
+fn height(item: &DrawingItem, primitive: usize) -> Option<(f64, f64)> {
+  // Объекты записаны в порядке добавления геометрии. Надписи имеют пустые диапазоны.
+  let objects = &item.appearance.elevations;
+  let index = objects.partition_point(|o| o.primitives.end <= primitive);
+  let Some(object) = objects
+    .get(index)
+    .filter(|o| o.primitives.contains(&primitive))
+  else {
+    return Some((0.0, 0.0));
+  };
+  let z = object.range?;
+  Some((z.min, z.max))
+}
+
+fn on_level(item: &DrawingItem, primitive: usize, elevation: RegionElevation) -> bool {
+  let RegionElevation::Level(level) = elevation else {
+    return true;
+  };
+  let tolerance = crate::elevation::TOLERANCE_MM / item.units.factor();
+  height(item, primitive).is_some_and(|(min, max)| min >= level && max - level <= tolerance)
+}
+
+struct Footprint {
+  boundary: Boundary,
+  edges: Vec<Edge>,
+  coincident: Vec<usize>,
+}
+
+impl Footprint {
+  fn relevant_primitives(&self, edges: &[Edge], tolerance: f64) -> Result<HashSet<usize>, String> {
+    let mut relevant: HashSet<_> = self.edges.iter().map(|e| e.primitive).collect();
+    let index = SpatialIndex::new(
+      self.edges.len(),
+      self
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, edge)| (i, edge.shape.bounds())),
+    );
+    let mut comparisons = 0;
+    for edge in edges {
+      if relevant.contains(&edge.primitive) {
+        continue;
+      }
+      let bounds = expanded(edge.shape.bounds(), tolerance);
+      if !crate::spatial::intersects(bounds, self.boundary.bounds) {
+        continue;
+      }
+      let (a, b) = edge.shape.ends();
+      // Габариты не отличают выемку в детали от материала. Проверяем сами кривые.
+      let nearby = index.query(bounds);
+      comparisons += nearby.len() + 2 * self.boundary.points.len();
+      if comparisons > 50_000_000 {
+        return Err("Слишком сложная граница детали. Оставьте видимыми только нужные слои.".into());
+      }
+      if [a, b]
+        .iter()
+        .any(|p| contains_bounds(self.boundary.bounds, *p) && inside(&self.boundary.points, *p))
+        || nearby.into_iter().any(|i| {
+          let other = self.edges[i].shape;
+          let (c, d) = other.ends();
+          [a, b]
+            .iter()
+            .any(|p| distance(*p, c) <= tolerance || distance(*p, d) <= tolerance)
+            || !crate::planar::pair_contacts(edge.shape, other, tolerance * 0.1).is_empty()
+        })
+      {
+        relevant.insert(edge.primitive);
+      }
+    }
+    Ok(relevant)
+  }
+}
+
+fn expanded(bounds: Bounds, delta: f64) -> Bounds {
+  Bounds {
+    min: Point::new(bounds.min.x - delta, bounds.min.y - delta),
+    max: Point::new(bounds.max.x + delta, bounds.max.y + delta),
+  }
+}
+
+// None — промах. Ошибка означает, что под курсором есть геометрия, но выдавать размер опасно.
+pub fn pick_region(
+  item: &DrawingItem,
+  point: Point,
+  contour_only: bool,
+  elevation: RegionElevation,
+) -> Result<Option<RegionHit>, String> {
+  if item.appearance.hidden || !contains_bounds(item.bounds, point) {
+    return Ok(None);
+  }
+  let Some(footprint) = find_boundary(item, point, contour_only, elevation)? else {
+    return Ok(None);
+  };
+  let tolerance = crate::elevation::TOLERANCE_MM / item.units.factor();
+  let result = if contour_only {
+    if elevation == RegionElevation::SinglePlane {
+      let indices = footprint
+        .edges
+        .iter()
+        .map(|e| e.primitive)
+        .chain(footprint.coincident.iter().copied());
+      let choices = ElevationChoices::for_primitives(item, indices);
+      if choices.needs_choice() {
+        return Ok(Some(RegionHit::Choose(choices)));
+      }
+    }
+    finish_contour(item, footprint, elevation)?
+  } else {
+    if item.unsupported_entities > 0 {
+      return Err(
+        "Часть сущностей не показана. Достоверную площадь этого файла определить нельзя.".into(),
+      );
+    }
+    let indices = nearby_primitives(item, expanded(footprint.boundary.bounds, tolerance));
+    let mut edges = drawing_edges_for(
+      item,
+      indices
+        .into_iter()
+        .filter(|&i| on_level(item, i, elevation)),
+    );
+    if edges.limited {
+      return Err("Слишком много участков для расчёта детали. Для элемента плана выберите «Отдельный контур» или оставьте только нужные слои.".into());
+    }
+    let relevant = footprint.relevant_primitives(&edges.values, tolerance)?;
+    if elevation == RegionElevation::SinglePlane {
+      let choices = ElevationChoices::for_primitives(item, relevant.iter().copied());
+      if choices.needs_choice() {
+        return Ok(Some(RegionHit::Choose(choices)));
+      }
+    }
+    edges.values.retain(|e| relevant.contains(&e.primitive));
+    finish_detail(item, point, edges, footprint.boundary.area, elevation)?
+  };
+  Ok(Some(RegionHit::Ready(std::sync::Arc::new(result))))
+}
+
+#[cfg(test)]
 pub fn measure_region(item: &DrawingItem, point: Point) -> Result<RegionMeasurement, String> {
-  if item.unsupported_entities > 0 {
-    return Err(
-      "Часть сущностей не показана. Достоверную площадь этого файла определить нельзя.".into(),
-    );
+  measure_single_plane(item, point, false)
+}
+
+#[cfg(test)]
+pub fn measure_contour(item: &DrawingItem, point: Point) -> Result<RegionMeasurement, String> {
+  measure_single_plane(item, point, true)
+}
+
+#[cfg(test)]
+fn measure_single_plane(
+  item: &DrawingItem,
+  point: Point,
+  contour: bool,
+) -> Result<RegionMeasurement, String> {
+  match pick_region(item, point, contour, RegionElevation::SinglePlane)? {
+    Some(RegionHit::Ready(result)) => Ok(std::sync::Arc::unwrap_or_clone(result)),
+    Some(RegionHit::Choose(_)) => Err("Выберите уровень Z или общую проекцию.".into()),
+    None => Err("Не найден замкнутый контур под курсором.".into()),
   }
-  let tolerance = 0.01 / item.units.factor();
-  let edges = drawing_edges(item);
-  if edges.limited {
-    return Err(
-      "Слишком много участков для расчёта детали. Для элемента плана выберите «Отдельный контур» или оставьте только нужные слои.".into(),
-    );
-  }
+}
+
+fn finish_detail(
+  item: &DrawingItem,
+  point: Point,
+  edges: crate::planar::Edges,
+  outer_area: f64,
+  elevation: RegionElevation,
+) -> Result<RegionMeasurement, String> {
+  let tolerance = crate::elevation::TOLERANCE_MM / item.units.factor();
   let graph = EndpointGraph::new(&edges.values, tolerance);
   let boundaries = boundaries(&edges.values, &graph)?;
   let root = boundaries.iter().enumerate()
@@ -65,6 +258,10 @@ pub fn measure_region(item: &DrawingItem, point: Point) -> Result<RegionMeasurem
     .map(|(i, _)| i)
     .ok_or("Не найден замкнутый контур под курсором. Щёлкните внутри детали; проверьте разрывы и разветвления.")?;
   let outer = &boundaries[root];
+  // Наложение внешних контуров не должно превращать оставшееся отверстие в деталь.
+  if outer.area < outer_area * (1.0 - 1e-9) {
+    return Err("Внешний контур неоднозначен. Проверьте наложения и касания.".into());
+  }
   let selected: Vec<_> = boundaries
     .iter()
     .enumerate()
@@ -97,7 +294,7 @@ pub fn measure_region(item: &DrawingItem, point: Point) -> Result<RegionMeasurem
     selected.iter().map(|i| (*i, boundaries[*i].bounds)),
   );
   let mut result = RegionMeasurement {
-    elevation: RegionElevation::SinglePlane,
+    elevation,
     area: 0.0,
     perimeter: 0.0,
     holes: 0,
@@ -143,11 +340,22 @@ pub fn measure_region(item: &DrawingItem, point: Point) -> Result<RegionMeasurem
   Ok(result)
 }
 
-pub fn measure_contour(item: &DrawingItem, point: Point) -> Result<RegionMeasurement, String> {
-  let tolerance = 0.01 / item.units.factor();
-  let mut best: Option<(Boundary, Vec<Edge>)> = None;
+fn find_boundary(
+  item: &DrawingItem,
+  point: Point,
+  contour_only: bool,
+  elevation: RegionElevation,
+) -> Result<Option<Footprint>, String> {
+  let tolerance = crate::elevation::TOLERANCE_MM / item.units.factor();
+  let mut search = BoundarySearch {
+    point,
+    tolerance,
+    contour_only,
+    best: None,
+    work: 0,
+  };
+  let visible = |i| item.appearance.primitive_diagnostic(i) && on_level(item, i, elevation);
   let mut visited = HashSet::new();
-  let mut work = 0;
   // Замкнутые DXF-объекты выбираются независимо от посторонних линий плана.
   for index in nearby_primitives(
     item,
@@ -156,39 +364,36 @@ pub fn measure_contour(item: &DrawingItem, point: Point) -> Result<RegionMeasure
       max: point,
     },
   ) {
-    if !item.appearance.primitive_diagnostic(index)
-      || !closed_primitive(&item.primitives[index], tolerance)
-    {
+    if !visible(index) || !closed_primitive(&item.primitives[index], tolerance) {
       continue;
     }
     visited.insert(index);
-    consider_contour(item, &[index], point, tolerance, &mut work, &mut best)?;
+    search.consider(item, &[index])?;
   }
-  // Замкнутый объект уже определяет нужную границу. Посторонние цепочки плана к нему не относятся.
-  if best.is_none() {
-    // Если готового объекта нет, собираем контур из отдельных LINE/ARC по соседним концам.
-    let right = best
-      .as_ref()
-      .map_or(item.bounds.max.x, |(b, _)| b.bounds.max.x);
-    let mut seeds = nearby_primitives(
-      item,
-      Bounds {
-        min: point,
-        max: Point::new(right, point.y),
-      },
-    );
-    seeds.sort_by(|a, b| {
-      let x = |i| primitive_bounds(item, i).map_or(f64::INFINITY, |b| b.min.x.max(point.x));
-      x(*a).total_cmp(&x(*b))
-    });
+  // Для детали ищем и внешнюю цепочку LINE/ARC, даже если попали внутрь отверстия.
+  if search.best.is_none() || !contour_only {
+    // Любая окружающая точку граница пересекает все четыре луча. Берём наименее
+    // загруженный, чтобы длинный ряд посторонних объектов не исчерпал лимит.
+    let seeds = [
+      Point::new(item.bounds.max.x, point.y),
+      Point::new(item.bounds.min.x, point.y),
+      Point::new(point.x, item.bounds.max.y),
+      Point::new(point.x, item.bounds.min.y),
+    ]
+    .into_iter()
+    .filter_map(|end| Bounds::from_points([point, end]))
+    .map(|bounds| nearby_primitives(item, expanded(bounds, tolerance)))
+    .min_by_key(Vec::len)
+    .unwrap_or_default();
     for first in seeds {
       if visited.contains(&first)
-        || !item.appearance.primitive_diagnostic(first)
+        || !visible(first)
+        || !matches!(&item.primitives[first], Primitive::Path { curves, .. } if !curves.is_empty())
         || closed_primitive(&item.primitives[first], tolerance)
       {
         continue;
       }
-      if work > 100_000 {
+      if search.work > 100_000 {
         return Err("Слишком много соседних контуров. Для однозначного выбора оставьте видимыми только нужные слои.".into());
       }
       let mut component = Vec::new();
@@ -202,13 +407,13 @@ pub fn measure_contour(item: &DrawingItem, point: Point) -> Result<RegionMeasure
         for endpoint in primitive_ends(&item.primitives[index]) {
           let neighbors =
             nearby_primitives(item, crate::spatial::neighborhood(endpoint, tolerance));
-          work += neighbors.len();
-          if work > 200_000 {
+          search.work += neighbors.len();
+          if search.work > 200_000 {
             return Err("Слишком плотная геометрия для локального расчёта. Оставьте видимыми только нужные слои.".into());
           }
           for neighbor in neighbors {
             if visited.contains(&neighbor)
-              || !item.appearance.primitive_diagnostic(neighbor)
+              || !visible(neighbor)
               || closed_primitive(&item.primitives[neighbor], tolerance)
             {
               continue;
@@ -223,12 +428,19 @@ pub fn measure_contour(item: &DrawingItem, point: Point) -> Result<RegionMeasure
           }
         }
       }
-      consider_contour(item, &component, point, tolerance, &mut work, &mut best)?;
+      search.consider(item, &component)?;
     }
   }
-  let (boundary, edges) = best.ok_or("Не найден отдельный замкнутый контур под курсором. Приблизьте элемент; проверьте видимость слоёв, разрывы и разветвления.")?;
-  let selected_edges: Vec<_> = boundary.edges.iter().map(|i| edges[*i]).collect();
-  let intersections = contacts(&selected_edges, 0.001 / item.units.factor());
+  Ok(search.best)
+}
+
+fn finish_contour(
+  item: &DrawingItem,
+  footprint: Footprint,
+  elevation: RegionElevation,
+) -> Result<RegionMeasurement, String> {
+  let boundary = footprint.boundary;
+  let intersections = contacts(&footprint.edges, 0.001 / item.units.factor());
   if intersections.limited || !intersections.values.is_empty() {
     return Err(
       "Выбранный контур пересекает или дублирует сам себя; достоверную площадь определить нельзя."
@@ -236,7 +448,7 @@ pub fn measure_contour(item: &DrawingItem, point: Point) -> Result<RegionMeasure
     );
   }
   Ok(RegionMeasurement {
-    elevation: RegionElevation::SinglePlane,
+    elevation,
     area: boundary.area,
     perimeter: boundary.perimeter,
     approximate: boundary.approximate,
@@ -249,41 +461,90 @@ pub fn measure_contour(item: &DrawingItem, point: Point) -> Result<RegionMeasure
   })
 }
 
-fn consider_contour(
-  item: &DrawingItem,
-  indices: &[usize],
+struct BoundarySearch {
   point: Point,
   tolerance: f64,
-  work: &mut usize,
-  best: &mut Option<(Boundary, Vec<Edge>)>,
-) -> Result<(), String> {
-  let edges = drawing_edges_for(item, indices.iter().copied());
-  *work += edges.values.len();
-  if edges.limited || edges.values.len() > 20_000 || *work > 200_000 {
-    return Err(
-      "Слишком сложный контур для локального расчёта. Оставьте видимыми только нужные слои.".into(),
-    );
-  }
-  let graph = EndpointGraph::new(&edges.values, tolerance);
-  let candidate = boundaries(&edges.values, &graph)?
-    .into_iter()
-    .filter(|b| contains_bounds(b.bounds, point) && inside(&b.points, point))
-    .min_by(|a, b| a.area.total_cmp(&b.area));
-  if let Some(candidate) = candidate
-    && best.as_ref().is_none_or(|(b, _)| candidate.area < b.area)
-  {
-    *best = Some((candidate, edges.values));
-  }
-  Ok(())
+  contour_only: bool,
+  best: Option<Footprint>,
+  work: usize,
 }
 
-fn primitive_bounds(item: &DrawingItem, index: usize) -> Option<Bounds> {
-  item
-    .appearance
-    .primitive_bounds
-    .get(index)
-    .copied()
-    .or_else(|| item.primitives.get(index)?.bounds())
+impl BoundarySearch {
+  fn consider(&mut self, item: &DrawingItem, indices: &[usize]) -> Result<(), String> {
+    let edges = drawing_edges_for(item, indices.iter().copied());
+    self.work += edges.values.len();
+    if edges.limited || edges.values.len() > 20_000 || self.work > 200_000 {
+      return Err(
+        "Слишком сложный контур для локального расчёта. Оставьте видимыми только нужные слои."
+          .into(),
+      );
+    }
+    // Совпадающие в проекции цепочки могут по отдельности быть корректными контурами.
+    let mut found_on_level = false;
+    if indices.len() > 1 {
+      let choices = ElevationChoices::for_primitives(item, indices.iter().copied());
+      if choices.needs_choice() {
+        let mut by_level = vec![Vec::new(); choices.levels.len()];
+        for &edge in &edges.values {
+          let Some((min, _)) = height(item, edge.primitive) else {
+            continue;
+          };
+          let end = choices.levels.partition_point(|z| *z <= min);
+          if end > 0
+            && on_level(
+              item,
+              edge.primitive,
+              RegionElevation::Level(choices.levels[end - 1]),
+            )
+          {
+            by_level[end - 1].push(edge);
+          }
+        }
+        for level in by_level {
+          found_on_level |= self.consider_edges(&level, false)?;
+        }
+      }
+    }
+    self.consider_edges(&edges.values, !found_on_level)?;
+    Ok(())
+  }
+
+  fn consider_edges(&mut self, edges: &[Edge], check_ambiguity: bool) -> Result<bool, String> {
+    let graph = EndpointGraph::new(edges, self.tolerance);
+    let mut found = false;
+    for boundary in boundaries(edges, &graph)? {
+      if !contains_bounds(boundary.bounds, self.point) || !inside(&boundary.points, self.point) {
+        continue;
+      }
+      found = true;
+      if let Some(best) = &mut self.best {
+        let old = &best.boundary;
+        if (old.area - boundary.area).abs() <= old.area * 1e-10
+          && distance(old.bounds.min, boundary.bounds.min) <= self.tolerance
+          && distance(old.bounds.max, boundary.bounds.max) <= self.tolerance
+        {
+          best
+            .coincident
+            .extend(boundary.edges.iter().map(|&i| edges[i].primitive));
+          continue;
+        }
+        if (self.contour_only && old.area <= boundary.area)
+          || (!self.contour_only && old.area >= boundary.area)
+        {
+          continue;
+        }
+      }
+      self.best = Some(Footprint {
+        edges: boundary.edges.iter().map(|&i| edges[i]).collect(),
+        boundary,
+        coincident: Vec::new(),
+      });
+    }
+    if !found && check_ambiguity && graph.encloses(edges, self.point) {
+      return Err("Под курсором есть замкнутый путь с наложением, пересечением или разветвлением. Однозначную площадь определить нельзя.".into());
+    }
+    Ok(found)
+  }
 }
 
 fn nearby_primitives(item: &DrawingItem, bounds: Bounds) -> Vec<usize> {
@@ -368,6 +629,49 @@ impl EndpointGraph {
       nodes,
       adjacent,
     }
+  }
+
+  fn encloses(&self, edges: &[Edge], point: Point) -> bool {
+    // Два пути к одной вершине с разной чётностью пересечений луча образуют
+    // замкнутый обход вокруг курсора. Это попадание даже при раздвоении границы.
+    let crossings: Vec<_> = edges
+      .iter()
+      .enumerate()
+      .map(|(i, edge)| {
+        let [a, b] = self.nodes[i];
+        let mut previous = self.positions[a];
+        let mut odd = false;
+        for next in edge.shape.points().into_iter().chain([self.positions[b]]) {
+          odd ^= ray_crosses(previous, next, point);
+          previous = next;
+        }
+        odd
+      })
+      .collect();
+    let mut parity = vec![None; self.positions.len()];
+    for start in 0..self.positions.len() {
+      if parity[start].is_some() {
+        continue;
+      }
+      parity[start] = Some(false);
+      let mut stack = vec![start];
+      while let Some(node) = stack.pop() {
+        for &edge in &self.adjacent[node] {
+          let [a, b] = self.nodes[edge];
+          let next = if a == node { b } else { a };
+          let value = parity[node].unwrap() ^ crossings[edge];
+          if let Some(old) = parity[next] {
+            if old != value {
+              return true;
+            }
+          } else {
+            parity[next] = Some(value);
+            stack.push(next);
+          }
+        }
+      }
+    }
+    false
   }
 
   fn closed_core(&self) -> Vec<bool> {
@@ -644,6 +948,11 @@ fn contains_bounds(b: Bounds, p: Point) -> bool {
 fn bounds_inside(a: Bounds, b: Bounds) -> bool {
   contains_bounds(a, b.min) && contains_bounds(a, b.max)
 }
+
+fn ray_crosses(a: Point, b: Point, p: Point) -> bool {
+  (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+}
+
 fn inside(points: &[Point], p: Point) -> bool {
   let mut inside = false;
   if points.is_empty() {
@@ -651,9 +960,7 @@ fn inside(points: &[Point], p: Point) -> bool {
   }
   let mut a = points[points.len() - 1];
   for &b in points {
-    if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-      inside = !inside;
-    }
+    inside ^= ray_crosses(a, b, p);
     a = b;
   }
   inside

@@ -14,6 +14,8 @@ mod elevation;
 mod geometry;
 #[path = "../src/planar.rs"]
 mod planar;
+#[path = "../src/source_stamp.rs"]
+mod source_stamp;
 #[path = "../src/spatial.rs"]
 mod spatial;
 
