@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 const STEP_LIMIT: usize = 96;
 const REMOVAL_LIMIT: usize = 4;
+const WHEEL_PAUSE: f64 = 0.3;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Placement {
@@ -40,6 +41,7 @@ pub(super) enum Gesture {
 
 struct Motion {
   gesture: Gesture,
+  invalidated_area: bool,
   placement: Placement,
   selected: Option<usize>,
 }
@@ -139,6 +141,7 @@ struct Removed {
   item: DrawingItem,
   dimensions: Vec<(usize, Dimension)>,
   visibility: FileVisibility,
+  checked_file: Option<usize>,
   tool: Tool,
 }
 
@@ -205,7 +208,7 @@ impl DxfCanvasApp {
       && previous.placement.index == index
     {
       let ongoing = match (previous.gesture, gesture) {
-        (Gesture::Wheel(last), Gesture::Wheel(now)) => now - last <= 0.3,
+        (Gesture::Wheel(last), Gesture::Wheel(now)) => now - last <= WHEEL_PAUSE,
         (Gesture::Slider, Gesture::Slider) => true,
         _ => false,
       };
@@ -217,19 +220,57 @@ impl DxfCanvasApp {
     self.finish_motion();
     self.history.motion = Some(Motion {
       gesture,
+      invalidated_area: false,
       placement: Placement::new(index, &self.items[index]),
       selected: self.selected_item,
     });
   }
 
+  pub(super) fn update_motion(&mut self) {
+    self.recalculate_world_bounds();
+    if self.diagnostics.enabled
+      && self.diagnostics.options.area.is_some()
+      && let Some(motion) = &mut self.history.motion
+      && !motion.invalidated_area
+      && motion.placement
+        != Placement::new(motion.placement.index, &self.items[motion.placement.index])
+    {
+      // Пока пользователь двигает объект, старая подсветка уже неверна. Новую
+      // проверку запускаем только после отпускания мыши или остановки колеса.
+      self.diagnostics.invalidate();
+      motion.invalidated_area = true;
+    }
+  }
+
+  pub(super) fn finish_idle_wheel(&mut self, context: &egui::Context) {
+    if let Some(Gesture::Wheel(last)) = self.history.motion.as_ref().map(|m| m.gesture) {
+      let remaining = WHEEL_PAUSE - (context.input(|input| input.time) - last);
+      if remaining > 0.0 {
+        context.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+      } else {
+        self.finish_motion();
+      }
+    }
+  }
+
   pub(super) fn finish_motion(&mut self) {
     if let Some(motion) = self.history.motion.take() {
       let before = motion.placement;
-      if before != Placement::new(before.index, &self.items[before.index]) {
+      let changed = before != Placement::new(before.index, &self.items[before.index]);
+      if changed {
         self
           .history
           .push(Action::Transform(before, motion.selected));
       }
+      if changed || motion.invalidated_area {
+        self.refresh_area_check();
+      }
+    }
+  }
+
+  fn refresh_area_check(&mut self) {
+    if self.diagnostics.enabled && self.diagnostics.options.area.is_some() {
+      self.refresh_checks();
     }
   }
 
@@ -260,6 +301,7 @@ impl DxfCanvasApp {
             .history
             .push(Action::Transform(placement, self.selected_item));
           self.recalculate_world_bounds();
+          self.refresh_area_check();
         }
         self.selected_item = Some(index);
       }
@@ -303,6 +345,7 @@ impl DxfCanvasApp {
         zoom: self.zoom,
         selected: self.selected_item,
       });
+      self.refresh_area_check();
     }
   }
 
@@ -438,6 +481,7 @@ impl DxfCanvasApp {
       .collect();
     let removed = Removed {
       visibility: FileVisibility::capture(self),
+      checked_file: self.diagnostics.options.file,
       item: self.items.remove(index),
       index,
       dimensions,
@@ -448,9 +492,7 @@ impl DxfCanvasApp {
     if self.items.len() < 2 && self.measurements.tool == Tool::Align {
       self.measurements.set_tool(Tool::Select);
     }
-    if index < self.diagnostics.reports.len() {
-      self.diagnostics.reports.remove(index);
-    }
+    self.diagnostics.options.file = without_index(self.diagnostics.options.file, index);
     self.selected_item = without_index(self.selected_item, index);
     self.workspace.layer_owner = without_index(self.workspace.layer_owner, index);
     if let Some(previous) = &mut self.isolation {
@@ -463,9 +505,9 @@ impl DxfCanvasApp {
         && let Some(previous) = self.isolation.take()
       {
         previous.apply(self);
-        self.refresh_checks();
       }
     }
+    self.refresh_checks();
     self.reset_targets();
     self.recalculate_world_bounds();
     if self.items.is_empty() {
@@ -483,6 +525,11 @@ impl DxfCanvasApp {
 
   fn restore_removed(&mut self, removed: Removed) {
     let index = removed.index;
+    self.diagnostics.options.file = match self.diagnostics.options.file {
+      Some(i) => Some(i + usize::from(i >= index)),
+      None if removed.checked_file == Some(index) => Some(index),
+      None => None,
+    };
     self.items.insert(index, removed.item);
     for dimension in &mut self.measurements.completed {
       if dimension.item >= index {
@@ -498,10 +545,10 @@ impl DxfCanvasApp {
   }
 
   pub(super) fn refresh_checks(&mut self) {
-    self.diagnostics.clear_selection();
+    self.diagnostics.invalidate();
     if self.diagnostics.enabled {
-      self.diagnostics.reports.clear();
-      self.checking.request();
+      let visible = self.visible_file_indices().collect::<Vec<_>>();
+      self.checking.request_for(self.diagnostics.options, visible);
     }
   }
 
@@ -530,6 +577,7 @@ impl DxfCanvasApp {
       Action::Transform(before, selected) => {
         before.restore(&mut self.items);
         self.selected_item = selected;
+        self.refresh_area_check();
       }
       Action::Layout {
         placements,
@@ -545,6 +593,7 @@ impl DxfCanvasApp {
         self.zoom = zoom;
         self.needs_fit = false;
         self.needs_layout = false;
+        self.refresh_area_check();
       }
       Action::Removed(removed) => self.restore_removed(*removed),
       Action::Files(previous) => {
@@ -798,6 +847,84 @@ mod workspace_tests {
     wait_for_reports(&mut app);
     assert_eq!(app.diagnostics.reports.len(), 2);
     assert!(app.diagnostics.select(1, 0));
+  }
+
+  fn checked(app: &mut DxfCanvasApp) {
+    let context = egui::Context::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.checking.is_busy() {
+      if let Some(result) = app.checking.poll(&context, &app.items) {
+        app.diagnostics.reports = result.unwrap();
+      }
+      assert!(std::time::Instant::now() < deadline);
+      std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+  }
+
+  #[test]
+  fn fixed_area_rechecks_only_on_release_and_after_undo() {
+    let mut app = focus_test_app();
+    app.diagnostics.options.area = Some(app.items[1].placed_bounds());
+    app.diagnostics.options.file = Some(1);
+    app.refresh_checks();
+    checked(&mut app);
+    assert!(app.diagnostics.reports[0].skipped);
+    assert!(!app.diagnostics.reports[1].skipped);
+    let area = app.diagnostics.options.area;
+    app.begin_motion(1, Gesture::Drag);
+    for _ in 0..10 {
+      app.items[1].offset.x += 60.0;
+      app.update_motion();
+      assert!(app.diagnostics.reports.is_empty());
+      assert!(!app.checking.is_busy());
+    }
+    app.finish_motion();
+    assert!(app.checking.is_busy());
+    checked(&mut app);
+    assert!(app.diagnostics.reports[1].skipped);
+    app.undo_active_tool();
+    assert!(app.checking.is_busy());
+    checked(&mut app);
+    assert!(!app.diagnostics.reports[1].skipped);
+    assert_eq!(app.diagnostics.options.area, area);
+    app.remove_item(0);
+    assert_eq!(app.diagnostics.options.file, Some(0));
+    app.undo_active_tool();
+    checked(&mut app);
+    assert_eq!(app.diagnostics.options.file, Some(1));
+    assert!(app.diagnostics.reports[0].skipped);
+  }
+
+  #[test]
+  fn loading_with_nondefault_scope_defers_report_until_completion_or_cancel() {
+    let mut app = focus_test_app();
+    app.diagnostics.options.file = Some(1);
+    app.diagnostics.options.profile = crate::diagnostics::CheckProfile::Plan;
+    let context = egui::Context::default();
+    app.add_paths(vec![
+      "examples/measurement_demo.dxf".into(),
+      "examples/advanced_demo.dxf".into(),
+    ]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.items.len() == 2 {
+      app.poll_imports(&context);
+      assert!(std::time::Instant::now() < deadline);
+      std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(app.imports.is_busy());
+    assert!(!app.checking.is_busy());
+    assert!(app.diagnostics.reports.is_empty());
+    app.cancel_imports();
+    assert!(app.checking.is_busy());
+    checked(&mut app);
+    assert_eq!(app.diagnostics.reports.len(), 3);
+    assert!(app.diagnostics.reports[0].skipped);
+    assert!(!app.diagnostics.reports[1].skipped);
+    assert!(app.diagnostics.reports[2].skipped);
+    assert_eq!(
+      app.diagnostics.options.profile,
+      crate::diagnostics::CheckProfile::Plan
+    );
   }
 
   #[test]

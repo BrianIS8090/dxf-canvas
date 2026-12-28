@@ -91,6 +91,7 @@ pub struct DxfCanvasApp {
   needs_fit: bool,
   fit_initial_import: bool,
   selection_before_import: Option<usize>,
+  check_after_import: bool,
   selected_item: Option<usize>,
   interaction: Option<CanvasInteraction>,
   label_font_size: f32,
@@ -119,6 +120,7 @@ impl DxfCanvasApp {
       needs_fit: false,
       fit_initial_import: false,
       selection_before_import: None,
+      check_after_import: false,
       selected_item: None,
       interaction: None,
       label_font_size: DEFAULT_LABEL_FONT_SIZE,
@@ -168,25 +170,39 @@ impl DxfCanvasApp {
     if self.imports.is_busy() {
       self.imports.cancel();
       self.selected_item = self.selection_before_import.take();
-      if self.fit_initial_import {
-        self.needs_fit = !self.items.is_empty();
-        self.fit_initial_import = false;
-      }
+      self.finish_import_batch();
+    }
+  }
+
+  fn finish_import_batch(&mut self) {
+    self.selection_before_import = None;
+    // Вписываем только первую загрузку в пустое окно. Последующие импорты не двигают вид.
+    if std::mem::take(&mut self.fit_initial_import) {
+      self.needs_fit = !self.items.is_empty();
+    }
+    if std::mem::take(&mut self.check_after_import) {
+      self.refresh_checks();
     }
   }
 
   fn poll_imports(&mut self, context: &egui::Context) {
-    if let Some(result) = self.imports.poll(
-      context,
-      self.diagnostics.enabled && self.isolation.is_none(),
-    ) {
+    // Закреплённая область определяется в координатах холста после размещения.
+    let immediate = self.diagnostics.enabled
+      && self.isolation.is_none()
+      && self.diagnostics.options == Default::default();
+    if let Some(result) = self.imports.poll(context, immediate) {
       match result {
         Ok(mut loaded) => {
           if self.diagnostics.enabled {
-            self
-              .diagnostics
-              .reports
-              .push(loaded.report.unwrap_or_default());
+            if let Some(report) = loaded
+              .report
+              .filter(|_| immediate && !self.check_after_import)
+            {
+              self.diagnostics.reports.push(report);
+            } else {
+              self.diagnostics.invalidate();
+              self.check_after_import = true;
+            }
           }
           self.diagnostics.clear_selection();
           place_new_item(&mut loaded.item, &self.items);
@@ -201,12 +217,7 @@ impl DxfCanvasApp {
       }
     }
     if !self.imports.is_busy() {
-      self.selection_before_import = None;
-    }
-    // Вписываем только первую загрузку в пустое окно. Последующие импорты не двигают вид.
-    if self.fit_initial_import && !self.imports.is_busy() {
-      self.needs_fit = !self.items.is_empty();
-      self.fit_initial_import = false;
+      self.finish_import_batch();
     }
   }
 
@@ -481,6 +492,9 @@ impl DxfCanvasApp {
       }
     }
 
+    if item_changed {
+      self.update_motion();
+    }
     if primary_released
       || middle_released
       || (!primary_down && !middle_down && self.interaction.is_some())
@@ -488,9 +502,7 @@ impl DxfCanvasApp {
       self.finish_motion();
       self.interaction = None;
     }
-    if item_changed {
-      self.recalculate_world_bounds();
-    }
+    self.finish_idle_wheel(ui.ctx());
 
     let cursor = match self.interaction {
       Some(CanvasInteraction::Pan) if primary_down || middle_down => egui::CursorIcon::Grabbing,
@@ -1267,6 +1279,7 @@ mod tests {
       needs_fit: false,
       fit_initial_import: false,
       selection_before_import: None,
+      check_after_import: false,
       selected_item: Some(0),
       interaction: None,
       label_font_size: 20.0,

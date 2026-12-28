@@ -159,7 +159,7 @@ impl ImportQueue {
               if item.is_visible() {
                 analyze(&item)
               } else {
-                DiagnosticReport::default()
+                DiagnosticReport::skipped()
               }
             });
             Box::new(LoadedDrawing { item, report })

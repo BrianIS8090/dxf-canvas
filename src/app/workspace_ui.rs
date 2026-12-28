@@ -553,6 +553,7 @@ impl Default for WorkspaceUi {
 impl DxfCanvasApp {
   fn toggle_check(&mut self) {
     if self.diagnostics.enabled {
+      self.checking.cancel();
       self.diagnostics.clear();
     } else if self.visible_file_indices().next().is_some() {
       self.diagnostics.enabled = true;
@@ -1182,13 +1183,13 @@ impl DxfCanvasApp {
     if let Some((index, scale, slider)) = scale_change {
       self.begin_motion(index, history::Gesture::Slider);
       self.items[index].scale = scale;
+      self.update_motion();
       if !slider {
         self.finish_motion();
       }
       if self.measurements.tool == Tool::Align {
         self.measurements.set_tool(Tool::Align);
       }
-      self.recalculate_world_bounds();
     }
     if !ui.input(|input| input.pointer.button_down(PointerButton::Primary)) {
       self.finish_slider();
@@ -1517,7 +1518,7 @@ impl DxfCanvasApp {
               self.items.clear(); self.world_bounds = None; self.selected_item = None;
               self.workspace.origin = Default::default();
               self.measurements.set_tool(Tool::Select);
-              self.interaction = None; self.diagnostics.clear(); self.workspace.file_filter.clear();
+              self.interaction = None; self.checking.cancel(); self.diagnostics.clear(); self.workspace.file_filter.clear();
               self.workspace.focus_bounds = None;
               self.measurements.clear();
             } else {
