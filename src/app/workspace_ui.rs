@@ -24,16 +24,32 @@ mod tests {
     width: f32,
     events: Vec<egui::Event>,
   ) -> egui::FullOutput {
+    render(app, context, Vec2::new(width, 820.0), events, false)
+  }
+
+  pub(super) fn render(
+    app: &mut DxfCanvasApp,
+    context: &egui::Context,
+    size: Vec2,
+    events: Vec<egui::Event>,
+    with_canvas: bool,
+  ) -> egui::FullOutput {
     let mut output = context.run_ui(
       egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 820.0))),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
         events,
         ..Default::default()
       },
       |ui| {
+        app.handle_shortcuts_and_drop(context);
         app.show_toolbar(ui);
         app.show_inspector(ui);
         app.show_status(ui);
+        if with_canvas {
+          egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| app.draw_canvas(ui));
+        }
         app.show_workspace_dialogs(context);
       },
     );
@@ -47,8 +63,18 @@ mod tests {
     width: f32,
     label: &str,
   ) {
-    let _ = frame(app, context, width, vec![]);
-    let output = frame(app, context, width, vec![]);
+    click_in(app, context, Vec2::new(width, 820.0), label, false);
+  }
+
+  pub(super) fn click_in(
+    app: &mut DxfCanvasApp,
+    context: &egui::Context,
+    size: Vec2,
+    label: &str,
+    with_canvas: bool,
+  ) {
+    let _ = render(app, context, size, vec![], with_canvas);
+    let output = render(app, context, size, vec![], with_canvas);
     let point = context
       .data_mut(|data| data.get_temp::<Rect>(egui::Id::new(("control", label))))
       .map(|rect| rect.center())
@@ -61,11 +87,15 @@ mod tests {
         })
       })
       .unwrap_or_else(|| panic!("Кнопка не найдена: {label}"));
+    assert!(
+      Rect::from_min_size(Pos2::ZERO, size).contains(point),
+      "Кнопка «{label}» за пределами окна {size:?} — {point:?}"
+    );
     for pressed in [true, false] {
-      let _ = frame(
+      let _ = render(
         app,
         context,
-        width,
+        size,
         vec![
           egui::Event::PointerMoved(point),
           egui::Event::PointerButton {
@@ -75,6 +105,7 @@ mod tests {
             modifiers: Modifiers::NONE,
           },
         ],
+        with_canvas,
       );
     }
   }
@@ -569,6 +600,7 @@ enum ClearTarget {
 pub(super) struct WorkspaceUi {
   tab: InspectorTab,
   file_filter: String,
+  pub(super) editing_search: bool,
   pub(super) unit_prompt: Option<properties::UnitPrompt>,
   pub(super) current_view: Option<Bounds>,
   properties_open: bool,
@@ -588,6 +620,7 @@ impl Default for WorkspaceUi {
     Self {
       tab: InspectorTab::Files,
       file_filter: String::new(),
+      editing_search: false,
       unit_prompt: None,
       current_view: None,
       properties_open: false,
@@ -924,6 +957,7 @@ impl DxfCanvasApp {
   }
 
   pub(super) fn show_inspector(&mut self, root: &mut egui::Ui) {
+    self.workspace.editing_search = false;
     if self.items.is_empty() || !self.workspace.inspector_visible {
       return;
     }
@@ -973,6 +1007,10 @@ impl DxfCanvasApp {
           InspectorTab::Check => self.check_panel(ui),
         }
       });
+    self.workspace.editing_search = matches!(
+      self.workspace.tab,
+      InspectorTab::Files | InspectorTab::Layers
+    ) && root.ctx().egui_wants_keyboard_input();
   }
 
   pub(super) fn show_visibility_recovery(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -1608,6 +1646,9 @@ impl DxfCanvasApp {
 
   pub(super) fn show_workspace_dialogs(&mut self, context: &egui::Context) {
     self.show_unit_dialog(context);
+    if !self.updates.open && context.input(|input| input.key_pressed(egui::Key::Escape)) {
+      self.workspace.clear_target = None;
+    }
     egui::Window::new("Управление и измерения").open(&mut self.workspace.help_open).collapsible(false).resizable(true).default_width(550.0).show(context, |ui| {
       if ui.button("Проверить обновления…").clicked() {
         self.updates.open = true;
