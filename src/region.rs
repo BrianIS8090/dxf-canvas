@@ -352,6 +352,7 @@ fn find_boundary(
     tolerance,
     contour_only,
     best: None,
+    gap_hit: false,
     work: 0,
   };
   let visible = |i| item.appearance.primitive_diagnostic(i) && on_level(item, i, elevation);
@@ -372,16 +373,19 @@ fn find_boundary(
   }
   // Для детали ищем и внешнюю цепочку LINE/ARC, даже если попали внутрь отверстия.
   if search.best.is_none() || !contour_only {
-    // Любая окружающая точку граница пересекает все четыре луча. Берём наименее
-    // загруженный, чтобы длинный ряд посторонних объектов не исчерпал лимит.
+    // Один луч может пройти через разрыв. Проверяем сразу оба направления
+    // наименее загруженной оси, затем обходим каждую связную цепочку один раз.
     let seeds = [
-      Point::new(item.bounds.max.x, point.y),
-      Point::new(item.bounds.min.x, point.y),
-      Point::new(point.x, item.bounds.max.y),
-      Point::new(point.x, item.bounds.min.y),
+      Bounds {
+        min: Point::new(item.bounds.min.x, point.y),
+        max: Point::new(item.bounds.max.x, point.y),
+      },
+      Bounds {
+        min: Point::new(point.x, item.bounds.min.y),
+        max: Point::new(point.x, item.bounds.max.y),
+      },
     ]
     .into_iter()
-    .filter_map(|end| Bounds::from_points([point, end]))
     .map(|bounds| nearby_primitives(item, expanded(bounds, tolerance)))
     .min_by_key(Vec::len)
     .unwrap_or_default();
@@ -431,6 +435,9 @@ fn find_boundary(
       search.consider(item, &component)?;
     }
   }
+  if search.best.is_none() && search.gap_hit {
+    return Err("Возможен разрыв контура вокруг точки. Проверьте границу перед измерением.".into());
+  }
   Ok(search.best)
 }
 
@@ -466,6 +473,7 @@ struct BoundarySearch {
   tolerance: f64,
   contour_only: bool,
   best: Option<Footprint>,
+  gap_hit: bool,
   work: usize,
 }
 
@@ -540,8 +548,12 @@ impl BoundarySearch {
         coincident: Vec::new(),
       });
     }
-    if !found && check_ambiguity && graph.encloses(edges, self.point) {
-      return Err("Под курсором есть замкнутый путь с наложением, пересечением или разветвлением. Однозначную площадь определить нельзя.".into());
+    if !found && check_ambiguity {
+      match graph.unresolved_boundary(edges, self.point) {
+        Some(UnresolvedBoundary::Ambiguous) => return Err("Под курсором есть замкнутый путь с наложением, пересечением или разветвлением. Однозначную площадь определить нельзя.".into()),
+        Some(UnresolvedBoundary::Gap) => self.gap_hit = true,
+        None => {}
+      }
     }
     Ok(found)
   }
@@ -582,6 +594,11 @@ fn closed_primitive(primitive: &Primitive, tolerance: f64) -> bool {
     }
     _ => false,
   }
+}
+
+enum UnresolvedBoundary {
+  Ambiguous,
+  Gap,
 }
 
 struct EndpointGraph {
@@ -631,7 +648,7 @@ impl EndpointGraph {
     }
   }
 
-  fn encloses(&self, edges: &[Edge], point: Point) -> bool {
+  fn unresolved_boundary(&self, edges: &[Edge], point: Point) -> Option<UnresolvedBoundary> {
     // Два пути к одной вершине с разной чётностью пересечений луча образуют
     // замкнутый обход вокруг курсора. Это попадание даже при раздвоении границы.
     let crossings: Vec<_> = edges
@@ -649,29 +666,48 @@ impl EndpointGraph {
       })
       .collect();
     let mut parity = vec![None; self.positions.len()];
+    let mut hit = None;
     for start in 0..self.positions.len() {
       if parity[start].is_some() {
         continue;
       }
       parity[start] = Some(false);
       let mut stack = vec![start];
+      let mut ends = Vec::new();
+      let mut simple = true;
+      let mut length = 0.0;
       while let Some(node) = stack.pop() {
+        match self.adjacent[node].len() {
+          1 => ends.push(node),
+          2 => {}
+          _ => simple = false,
+        }
         for &edge in &self.adjacent[node] {
           let [a, b] = self.nodes[edge];
           let next = if a == node { b } else { a };
           let value = parity[node].unwrap() ^ crossings[edge];
           if let Some(old) = parity[next] {
             if old != value {
-              return true;
+              return Some(UnresolvedBoundary::Ambiguous);
             }
           } else {
+            length += edges[edge].shape.length();
             parity[next] = Some(value);
             stack.push(next);
           }
         }
       }
+      // Зазор до 1 % длины цепочки учитываем исключительно для отказа при выборе.
+      // Сравнение чётности на концах не добавляет ребро и не меняет допуск стыка.
+      if simple
+        && let [a, b] = ends[..]
+        && distance(self.positions[a], self.positions[b]) <= length * 0.01
+        && (parity[a] != parity[b]) != ray_crosses(self.positions[a], self.positions[b], point)
+      {
+        hit = Some(UnresolvedBoundary::Gap);
+      }
     }
-    false
+    hit
   }
 
   fn closed_core(&self) -> Vec<bool> {
