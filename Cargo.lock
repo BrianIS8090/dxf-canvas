@@ -862,6 +862,7 @@ dependencies = [
 name = "dxf-canvas"
 version = "0.9.15"
 dependencies = [
+ "crc32fast",
  "dxf",
  "earcutr",
  "eframe",

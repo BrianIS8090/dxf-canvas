@@ -119,6 +119,7 @@ impl Transform2 {
 pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
   // Обе части импорта используют одни байты и одну кодировку, выбранную по заголовку.
   let bytes = std::fs::read(path)?;
+  let source = crate::source_stamp::SourceStamp::from_bytes(path, &bytes)?;
   let encoding = crate::raw_dxf::text_encoding(&bytes);
   let drawing = Drawing::load_with_encoding(&mut bytes.as_slice(), encoding)?;
   let raw = crate::raw_dxf::RawDxf::from_bytes(&bytes, encoding);
@@ -168,10 +169,13 @@ pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
   })?;
   let crate::cad_scene::SpaceContent {
     primitives,
-    appearance,
+    mut appearance,
     bounds,
     unsupported_entities,
   } = crate::cad_scene::DrawingSpaces::load(scenes, active);
+  appearance.spaces.source = Some(source);
+  let units = LengthUnit::from_dxf_code(drawing.header.default_drawing_units as i16);
+  appearance.spaces.source_units = units;
 
   let name = path
     .file_stem()
@@ -183,7 +187,7 @@ pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
   Ok(DrawingItem {
     rotation: Default::default(),
     appearance,
-    units: LengthUnit::from_dxf_code(drawing.header.default_drawing_units as i16),
+    units,
     path: PathBuf::from(path),
     name,
     primitives,

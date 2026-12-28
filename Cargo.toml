@@ -10,6 +10,7 @@ default = ["dwg"]
 dwg = []
 
 [dependencies]
+crc32fast = "1.5"
 dxf = "0.6.1"
 eframe = "0.36.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -18,8 +19,8 @@ thiserror = "2"
 earcutr = "0.5"
 encoding_rs = "0.8"
 tempfile = "3.27"
-serde_json = "1.0"
-serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+serde = { version = "1", features = ["derive", "rc"] }
 semver = "1"
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 

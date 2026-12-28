@@ -50,6 +50,7 @@ pub fn load_cancellable(
       "В этой сборке нет DWG-конвертера. Используйте полную Windows x64 версию приложения.".into(),
     );
   }
+  let source = crate::source_stamp::SourceStamp::read(path, cancelled)?;
   let directory = tempfile::Builder::new()
     .prefix("dxf-canvas-dwg-")
     .tempdir()
@@ -111,6 +112,8 @@ pub fn load_cancellable(
   let mut item = load_dxf(&converted)
     .map_err(|error| format!("Не удалось открыть результат DWG-конвертации: {error}"))?;
   // Холст сохраняет имя и путь исходного DWG, а не временного DXF.
+  source.check_metadata(path)?;
+  item.appearance.spaces.source = Some(source);
   item.path = path.to_path_buf();
   item.name = path
     .file_stem()

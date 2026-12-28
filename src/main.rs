@@ -32,6 +32,7 @@ mod measurement_ui;
 mod planar;
 mod raw_dxf;
 mod region;
+mod source_stamp;
 mod spatial;
 #[cfg(test)]
 mod test_fixtures;

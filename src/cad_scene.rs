@@ -127,6 +127,9 @@ pub(crate) struct SpaceContent {
 
 #[derive(Clone, Debug, Default)]
 pub struct DrawingSpaces {
+  // Сведения об исходном файле общие для всех вкладок и не меняются при выборе единиц.
+  pub source: Option<crate::source_stamp::SourceStamp>,
+  pub source_units: crate::geometry::LengthUnit,
   pub items: Vec<SpaceInfo>,
   pub active: usize,
   // Содержимое активной вкладки находится в DrawingItem. Вложенные сцены не владеют вкладками.
