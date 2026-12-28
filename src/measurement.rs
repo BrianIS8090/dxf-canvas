@@ -157,12 +157,15 @@ fn search_snap(
       if !item.appearance.primitive_visible(primitive_index) {
         continue;
       }
-      if let Some([start, end]) = item
-        .appearance
-        .source_curves
-        .get(&primitive_index)
-        .and_then(|source| source.seam())
-      {
+      let source = item.appearance.source_curves.get(&primitive_index);
+      if let Some(source) = source.filter(|source| source.arc_path) {
+        for &(point, kind) in &source.nodes {
+          if kind == crate::cad_scene::SourceNodeKind::Center {
+            offer(point, SnapKind::Center, false);
+          }
+        }
+      }
+      if let Some([start, end]) = source.and_then(|source| source.seam()) {
         if distance(start, end) <= 1.0e-9 {
           offer(start, SnapKind::CurveSeam, false);
         } else {
@@ -818,6 +821,94 @@ mod tests {
     let path = directory.path().join("measurement.dxf");
     drawing.save_file(&path).unwrap();
     crate::dxf_import::load_dxf(&path).unwrap()
+  }
+
+  #[test]
+  fn measurement_snaps_projected_centers_for_lengths_and_alignment() {
+    use dxf::entities::{Arc, Circle, Ellipse, Entity, EntityType};
+    let mut drawing = dxf::Drawing::new();
+    drawing.header.version = dxf::enums::AcadVersion::R2000;
+    for (i, entity) in [
+      EntityType::Circle(Circle {
+        center: dxf::Point::new(0.0, 0.0, 50.0),
+        radius: 20.0,
+        normal: dxf::Vector::new(0.0, 0.6, 0.8),
+        ..Default::default()
+      }),
+      EntityType::Ellipse(Ellipse {
+        center: dxf::Point::new(100.0, 30.0, 0.0),
+        major_axis: dxf::Vector::new(20.0, 0.0, 0.0),
+        minor_axis_ratio: 0.5,
+        start_parameter: 0.1,
+        end_parameter: 0.5,
+        ..Default::default()
+      }),
+      EntityType::Arc(Arc {
+        center: dxf::Point::new(-200.0, 0.0, 50.0),
+        radius: 20.0,
+        normal: dxf::Vector::new(0.0, 0.6, 0.8),
+        start_angle: 5.0,
+        end_angle: 25.0,
+        ..Default::default()
+      }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+      let mut entity = Entity::new(entity);
+      entity.common.layer = format!("L{i}");
+      drawing.add_entity(entity);
+    }
+    let mut item = imported(drawing);
+    item.rotation = crate::geometry::Rotation::new(0.8);
+    item.scale = 1.75;
+    let center = |i: usize| Point::new(i as f64 * 100.0, 30.0);
+    for i in 0..3 {
+      for zoom in [0.1, 1.0, 100.0, 10_000.0] {
+        let view = ViewTransform::centered(zoom, Pos2::ZERO, item.world_point(center(i)));
+        let items = std::slice::from_ref(&item);
+        let snap = snap_point(items, view, Pos2::ZERO, None).unwrap();
+        assert_eq!(snap.kind, SnapKind::Center);
+        assert!(distance(snap.point, center(i)) < 1e-9);
+        assert!(!snap.approximate);
+        let Primitive::Path { points, .. } = &item.primitives[i] else {
+          panic!()
+        };
+        let edge = view.world_to_screen(item.world_point(points[0]));
+        for diameter in [true, false] {
+          assert!(pick_round(items, view, edge, diameter).is_none());
+        }
+      }
+      let view = ViewTransform::centered(4.0, Pos2::ZERO, item.world_point(center(i)));
+      let layer = item.appearance.styles[i].layer;
+      item.appearance.layers[layer].visible = false;
+      assert!(snap_point(std::slice::from_ref(&item), view, Pos2::ZERO, None).is_none());
+      item.appearance.layers[layer].visible = true;
+    }
+    let view = ViewTransform::new(4.0, Pos2::ZERO);
+    let mut state = MeasurementState::default();
+    state.set_tool(Tool::Linear);
+    for i in [0, 1, 2] {
+      let mouse = view.world_to_screen(item.world_point(center(i)));
+      state.click(std::slice::from_ref(&item), view, mouse);
+    }
+    assert_eq!(state.completed[0].value(), 100.0);
+    state.set_tool(Tool::Align);
+    let mut items = [item.clone(), item];
+    items[1].offset.x += 1000.0;
+    let a = view.world_to_screen(items[0].world_point(center(2)));
+    let b = view.world_to_screen(items[1].world_point(center(1)));
+    assert_eq!(state.align_click(&mut items, view, a), Some(0));
+    items[1].appearance.hidden = true;
+    assert_eq!(state.align_click(&mut items, view, b), None);
+    items[1].appearance.hidden = false;
+    assert_eq!(state.align_click(&mut items, view, b), Some(0));
+    assert!(
+      distance(
+        items[0].world_point(center(2)),
+        items[1].world_point(center(1))
+      ) < 1e-9
+    );
   }
 
   #[test]
