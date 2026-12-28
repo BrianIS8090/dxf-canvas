@@ -83,6 +83,7 @@ pub struct DxfCanvasApp {
   needs_layout: bool,
   needs_fit: bool,
   fit_initial_import: bool,
+  selection_before_import: Option<usize>,
   selected_item: Option<usize>,
   interaction: Option<CanvasInteraction>,
   label_font_size: f32,
@@ -108,6 +109,7 @@ impl DxfCanvasApp {
       needs_layout: false,
       needs_fit: false,
       fit_initial_import: false,
+      selection_before_import: None,
       selected_item: None,
       interaction: None,
       label_font_size: DEFAULT_LABEL_FONT_SIZE,
@@ -140,12 +142,26 @@ impl DxfCanvasApp {
   }
 
   fn add_paths(&mut self, paths: Vec<PathBuf>) {
+    if !self.imports.is_busy() {
+      self.selection_before_import = self.selected_item;
+    }
     self.errors.extend(self.imports.enqueue(paths, &self.items));
     if self.imports.is_busy() {
       if self.items.is_empty() {
         self.fit_initial_import = true;
       }
       self.interaction = None;
+    }
+  }
+
+  fn cancel_imports(&mut self) {
+    if self.imports.is_busy() {
+      self.imports.cancel();
+      self.selected_item = self.selection_before_import.take();
+      if self.fit_initial_import {
+        self.needs_fit = !self.items.is_empty();
+        self.fit_initial_import = false;
+      }
     }
   }
 
@@ -682,6 +698,10 @@ impl DxfCanvasApp {
   }
 
   fn handle_shortcuts_and_drop(&mut self, context: &egui::Context) {
+    if self.imports.is_busy() && context.input(|input| input.key_pressed(egui::Key::Escape)) {
+      self.cancel_imports();
+      return;
+    }
     if self.checking.is_busy() || self.workspace_dialog_open() {
       return;
     }
@@ -750,6 +770,10 @@ impl eframe::App for DxfCanvasApp {
     let context = root_ui.ctx().clone();
     self.updates.poll(&context);
     self.handle_shortcuts_and_drop(&context);
+    // Действие пользователя имеет приоритет над результатом, пришедшим в этом же кадре.
+    if show_loading(&context, &self.imports) {
+      self.cancel_imports();
+    }
     if !self.checking.is_busy() {
       self.poll_imports(&context);
     }
@@ -797,7 +821,6 @@ impl eframe::App for DxfCanvasApp {
     egui::CentralPanel::default()
       .frame(egui::Frame::NONE)
       .show(root_ui, |ui| self.draw_canvas(ui));
-    show_loading(&context, &self.imports);
     self.checking.show(&context);
     self.show_workspace_dialogs(&context);
     self.updates.show(&context);
@@ -1204,6 +1227,7 @@ mod tests {
       needs_layout: false,
       needs_fit: false,
       fit_initial_import: false,
+      selection_before_import: None,
       selected_item: Some(0),
       interaction: None,
       label_font_size: 20.0,
@@ -1611,6 +1635,48 @@ mod tests {
     app.remove_item(0);
     assert!(app.items.is_empty() && app.world_bounds.is_none());
     assert!(app.measurements.completed.is_empty());
+  }
+
+  #[test]
+  fn loading_escape_keeps_previous_selection_measurements_and_finished_files() {
+    let context = egui::Context::default();
+    let mut app = focus_test_app();
+    app.selected_item = Some(1);
+    let view = (app.view_center, app.zoom);
+    let dimensions = format!("{:?}", app.measurements.completed);
+    app.add_paths(vec![
+      "examples/measurement_demo.dxf".into(),
+      "examples/advanced_demo.dxf".into(),
+    ]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.items.len() == 2 {
+      app.poll_imports(&context);
+      assert!(std::time::Instant::now() < deadline);
+      std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(app.imports.is_busy());
+    let mut output = context.run_ui(
+      egui::RawInput {
+        events: vec![egui::Event::Key {
+          key: egui::Key::Escape,
+          physical_key: None,
+          pressed: true,
+          repeat: false,
+          modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+      },
+      |_| app.handle_shortcuts_and_drop(&context),
+    );
+    output.textures_delta.clear();
+    app.poll_imports(&context);
+    assert!(!app.imports.is_busy());
+    assert_eq!(app.items.len(), 3);
+    assert_eq!(app.selected_item, Some(1));
+    assert_eq!(app.diagnostics.reports.len(), 3);
+    assert_eq!(format!("{:?}", app.measurements.completed), dimensions);
+    assert_eq!((app.view_center, app.zoom), view);
+    assert!(app.errors.is_empty());
   }
 
   #[test]

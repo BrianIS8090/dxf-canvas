@@ -3,6 +3,7 @@ use std::{
   path::{Path, PathBuf},
   sync::{
     Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
   },
 };
@@ -11,7 +12,7 @@ use eframe::egui;
 
 use crate::{
   diagnostics::{DiagnosticReport, analyze},
-  dwg_import::{is_dwg, load_drawing},
+  dwg_import::{is_dwg, load_cancellable},
   geometry::DrawingItem,
 };
 
@@ -26,6 +27,7 @@ struct ActiveImport {
   path: PathBuf,
   result: Receiver<ImportResult>,
   phase: Arc<Mutex<String>>,
+  cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -36,9 +38,32 @@ pub struct ImportQueue {
   completed: usize,
 }
 
+impl Drop for ImportQueue {
+  fn drop(&mut self) {
+    self.cancel();
+  }
+}
+
 impl ImportQueue {
+  fn running(&self) -> Option<&ActiveImport> {
+    self
+      .active
+      .as_ref()
+      .filter(|job| !job.cancelled.load(Ordering::Relaxed))
+  }
+
   pub fn is_busy(&self) -> bool {
-    self.active.is_some() || !self.pending.is_empty()
+    self.running().is_some() || !self.pending.is_empty()
+  }
+
+  pub fn cancel(&mut self) {
+    self.pending.clear();
+    if let Some(active) = &self.active {
+      // Чтение DXF внутри библиотеки неделимо. До выхода потока не начинаем следующий файл.
+      active.cancelled.store(true, Ordering::Relaxed);
+    }
+    self.total = 0;
+    self.completed = 0;
   }
 
   pub fn enqueue(&mut self, paths: Vec<PathBuf>, items: &[DrawingItem]) -> Vec<String> {
@@ -50,7 +75,7 @@ impl ImportQueue {
       .iter()
       .map(|item| path_key(&item.path))
       .chain(self.pending.iter().map(|path| path_key(path)))
-      .chain(self.active.iter().map(|active| path_key(&active.path)))
+      .chain(self.running().map(|active| path_key(&active.path)))
       .collect();
     let mut errors = Vec::new();
     for path in paths {
@@ -69,17 +94,18 @@ impl ImportQueue {
 
   pub fn progress(&self) -> Option<(&Path, usize, usize)> {
     let path = self
-      .active
-      .as_ref()
+      .running()
       .map(|job| &job.path)
       .or(self.pending.front())?;
     Some((path, self.completed + 1, self.total))
   }
 
   fn phase(&self) -> String {
+    if self.active.is_some() && self.running().is_none() {
+      return "Завершение предыдущей загрузки…".into();
+    }
     self
-      .active
-      .as_ref()
+      .running()
       .and_then(|active| active.phase.lock().ok().map(|text| text.clone()))
       .filter(|text| !text.is_empty())
       .unwrap_or_else(|| "Подготовка загрузки…".into())
@@ -95,9 +121,14 @@ impl ImportQueue {
           active.path.display()
         )),
       };
+      let cancelled = active.cancelled.load(Ordering::Relaxed);
       self.active = None;
-      self.completed += 1;
       context.request_repaint();
+      if cancelled {
+        // Игнорируем даже ответ, который успел прийти до нажатия «Отменить».
+        return None;
+      }
+      self.completed += 1;
       return Some(result);
     }
     let path = self.pending.pop_front()?;
@@ -106,6 +137,8 @@ impl ImportQueue {
     let (sender, result) = mpsc::channel();
     let phase = Arc::new(Mutex::new(String::new()));
     let worker_phase = phase.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = cancelled.clone();
     // Один файл за раз: большие DXF не загружаются одновременно и не умножают расход памяти.
     match std::thread::Builder::new()
       .name("dxf-import".into())
@@ -116,16 +149,18 @@ impl ImportQueue {
           }
           wake.request_repaint();
         };
-        let loaded = load_drawing(&worker_path, update_phase)
+        let loaded = load_cancellable(&worker_path, update_phase, &worker_cancelled)
           .map(|item| {
-            let report = diagnostics.then(|| {
+            let report = (diagnostics && !worker_cancelled.load(Ordering::Relaxed)).then(|| {
               update_phase("Проверка геометрии чертежа…");
               analyze(&item)
             });
             Box::new(LoadedDrawing { item, report })
           })
           .map_err(|error| format!("{}: {error}", worker_path.display()));
-        let _ = sender.send(loaded);
+        if !worker_cancelled.load(Ordering::Relaxed) {
+          let _ = sender.send(loaded);
+        }
         wake.request_repaint();
       }) {
       Ok(_) => {
@@ -133,6 +168,7 @@ impl ImportQueue {
           path,
           result,
           phase,
+          cancelled,
         });
         None
       }
@@ -148,10 +184,11 @@ impl ImportQueue {
   }
 }
 
-pub fn show_loading(context: &egui::Context, queue: &ImportQueue) {
+pub fn show_loading(context: &egui::Context, queue: &ImportQueue) -> bool {
   let Some((path, index, total)) = queue.progress() else {
-    return;
+    return false;
   };
+  let mut cancel = false;
   egui::Modal::new(egui::Id::new("dxf_loading"))
     .backdrop_color(egui::Color32::from_black_alpha(45))
     .show(context, |ui| {
@@ -177,9 +214,15 @@ pub fn show_loading(context: &egui::Context, queue: &ImportQueue) {
       );
       ui.add_space(6.0);
       ui.label(egui::RichText::new(queue.phase()).weak());
+      ui.add_space(8.0);
+      ui.horizontal(|ui| {
+        cancel = ui.button("Отменить загрузку").clicked();
+        ui.weak("Esc");
+      });
     });
   // Обновление также позволяет обнаружить аварийно завершившийся поток без сигнала от него.
   context.request_repaint_after(std::time::Duration::from_millis(16));
+  cancel
 }
 
 pub fn is_dxf(path: &Path) -> bool {
@@ -217,6 +260,7 @@ mod tests {
     let (_sender, result) = mpsc::channel();
     queue.active = Some(ActiveImport {
       path: queue.pending.pop_front().unwrap(),
+      cancelled: Arc::default(),
       result,
       phase: Arc::new(Mutex::new("Преобразование DWG → DXF…".into())),
     });
@@ -238,6 +282,7 @@ mod tests {
     let (_sender, result) = mpsc::channel();
     queue.active = Some(ActiveImport {
       path: queue.pending.pop_front().unwrap(),
+      cancelled: Arc::default(),
       result,
       phase: Arc::default(),
     });
@@ -254,6 +299,7 @@ mod tests {
     let (sender, result) = mpsc::channel();
     queue.active = Some(ActiveImport {
       path: queue.pending.pop_front().unwrap(),
+      cancelled: Arc::default(),
       result,
       phase: Arc::default(),
     });
@@ -274,6 +320,7 @@ mod tests {
     let (sender, result) = mpsc::channel();
     queue.active = Some(ActiveImport {
       path: queue.pending.pop_front().unwrap(),
+      cancelled: Arc::default(),
       result,
       phase: Arc::default(),
     });
@@ -305,12 +352,118 @@ mod tests {
   }
 
   #[test]
+  fn cancel_discards_success_or_error_and_waits_for_previous_reader_before_retry() {
+    let context = egui::Context::default();
+    for late_error in [true, false] {
+      let mut queue = ImportQueue::default();
+      let path = PathBuf::from("examples/measurement_demo.dxf");
+      queue.enqueue(vec![path.clone(), "вторая.dwg".into()], &[]);
+      let (sender, result) = mpsc::channel();
+      let cancelled = Arc::new(AtomicBool::new(false));
+      queue.active = Some(ActiveImport {
+        path: queue.pending.pop_front().unwrap(),
+        result,
+        phase: Arc::default(),
+        cancelled: cancelled.clone(),
+      });
+      queue.cancel();
+      assert!(cancelled.load(Ordering::Relaxed));
+      assert!(!queue.is_busy());
+      assert!(queue.progress().is_none());
+      queue.enqueue(vec![path.clone()], &[]);
+      assert_eq!(queue.progress(), Some((path.as_path(), 1, 1)));
+      assert!(queue.poll(&context, true).is_none());
+      assert_eq!(queue.pending.len(), 1);
+      assert!(queue.running().is_none());
+      let response = if late_error {
+        Err("Старая ошибка".into())
+      } else {
+        Ok(Box::new(LoadedDrawing {
+          item: crate::dxf_import::load_dxf(&path).unwrap(),
+          report: Some(Default::default()),
+        }))
+      };
+      sender.send(response).unwrap();
+      assert!(queue.poll(&context, true).is_none());
+      assert_eq!(queue.completed, 0);
+      assert_eq!(queue.pending.len(), 1);
+      assert!(queue.poll(&context, false).is_none());
+      assert!(queue.running().is_some());
+      let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+      loop {
+        if let Some(result) = queue.poll(&context, false) {
+          assert_eq!(result.unwrap().item.path, path);
+          break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+      }
+      assert!(!queue.is_busy());
+      assert_eq!(queue.completed, 1);
+    }
+  }
+
+  #[test]
+  fn modal_cancels_when_parent_panel_is_disabled() {
+    let context = egui::Context::default();
+    let mut queue = ImportQueue::default();
+    queue.enqueue(vec!["первый.dwg".into(), "второй.dxf".into()], &[]);
+    let mut frame = |events| {
+      let mut output = context.run_ui(
+        egui::RawInput {
+          events,
+          screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+          )),
+          ..Default::default()
+        },
+        |ui| {
+          ui.disable();
+          if show_loading(&context, &queue) {
+            queue.cancel();
+          }
+        },
+      );
+      output.textures_delta.clear();
+      output
+    };
+    let _ = frame(vec![]);
+    let _ = frame(vec![]);
+    let output = frame(vec![]);
+    let pos = output
+      .shapes
+      .iter()
+      .find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Отменить загрузку" => {
+          Some(text.pos + text.galley.size() * 0.5)
+        }
+        _ => None,
+      })
+      .unwrap();
+    for pressed in [true, false] {
+      let _ = frame(vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+          pos,
+          button: egui::PointerButton::Primary,
+          pressed,
+          modifiers: egui::Modifiers::NONE,
+        },
+      ]);
+    }
+    assert!(!queue.is_busy());
+  }
+
+  #[test]
   fn modal_shows_file_name_and_counter_only_while_busy() {
     let context = egui::Context::default();
     let mut queue = ImportQueue::default();
     queue.enqueue(vec!["длинное имя файла.dxf".into()], &[]);
     for _ in 0..2 {
-      let mut output = context.run_ui(Default::default(), |_| show_loading(&context, &queue));
+      let mut output = context.run_ui(Default::default(), |_| {
+        show_loading(&context, &queue);
+      });
       output.textures_delta.clear();
       let text = output
         .shapes
@@ -325,6 +478,7 @@ mod tests {
         assert!(text.contains("Загрузка DXF"));
         assert!(text.contains("Файл 1 из 1"));
         assert!(text.contains("длинное имя файла.dxf"));
+        assert!(text.contains("Отменить загрузку"));
         return;
       }
     }

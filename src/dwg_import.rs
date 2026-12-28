@@ -3,6 +3,7 @@ use std::{
   io::Read,
   path::Path,
   process::{Child, Command, Stdio},
+  sync::atomic::{AtomicBool, Ordering},
   time::{Duration, Instant},
 };
 
@@ -17,7 +18,24 @@ pub fn is_dwg(path: &Path) -> bool {
     .is_some_and(|extension| extension.eq_ignore_ascii_case("dwg"))
 }
 
+#[cfg(test)]
 pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, String> {
+  load_cancellable(path, phase, &AtomicBool::new(false))
+}
+
+pub fn load_cancellable(
+  path: &Path,
+  phase: impl Fn(&str),
+  cancelled: &AtomicBool,
+) -> Result<DrawingItem, String> {
+  let check_cancel = || {
+    if cancelled.load(Ordering::Relaxed) {
+      Err("Загрузка отменена.".to_owned())
+    } else {
+      Ok(())
+    }
+  };
+  check_cancel()?;
   if !is_dwg(path) {
     phase("Чтение DXF и подготовка чертежа…");
     return load_dxf(path).map_err(|error| error.to_string());
@@ -61,6 +79,7 @@ pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, St
     use std::os::windows::process::CommandExt;
     command.creation_flags(0x0800_0000);
   }
+  check_cancel()?;
   let mut child = ChildGuard(
     command
       .spawn()
@@ -70,6 +89,8 @@ pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, St
   let _job = WindowsJob::attach(&child.0)?;
   let started = Instant::now();
   let status = loop {
+    // ChildGuard завершает только созданный здесь процесс и ждёт его выхода.
+    check_cancel()?;
     if let Some(status) = child.0.try_wait().map_err(|error| error.to_string())? {
       break status;
     }
@@ -86,6 +107,7 @@ pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, St
   let report = bounded_text(&directory.path().join("report.json"), 640_000)?;
   let warnings = conversion_warnings(&report)?;
   phase("Чтение преобразованного DXF и подготовка чертежа…");
+  check_cancel()?;
   let mut item = load_dxf(&converted)
     .map_err(|error| format!("Не удалось открыть результат DWG-конвертации: {error}"))?;
   // Холст сохраняет имя и путь исходного DWG, а не временного DXF.
