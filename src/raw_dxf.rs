@@ -381,6 +381,7 @@ impl RawDxf {
         );
         if retain_all
           || matches!(code, 5 | 62 | 67 | 70 | 330 | 410 | 420 | 440)
+          || (record.kind == "DIMENSION" && matches!(code, 2 | 6 | 8 | 48 | 60 | 100 | 370))
           || (record.kind == "MTEXT" && matches!(code, 11 | 21 | 31 | 41 | 50))
         {
           record.pairs.push((code, value.trim_end().to_owned()));
@@ -503,7 +504,10 @@ impl RawDxf {
           .or_default()
           .push(record.clone());
       }
-      if matches!(record.kind.as_str(), "HATCH" | "ARC_DIMENSION") {
+      if matches!(
+        record.kind.as_str(),
+        "HATCH" | "ARC_DIMENSION" | "DIMENSION"
+      ) {
         self
           .extras
           .entry(block.clone())

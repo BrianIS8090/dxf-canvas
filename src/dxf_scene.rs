@@ -48,6 +48,22 @@ struct Block<'a> {
   sources: Vec<Source<'a>>,
 }
 
+// Библиотека возвращает только часть подтипов DIMENSION. Для записей без номеров
+// сверяем и подтип, чтобы пропущенный размер не занял место следующего.
+fn dimension_info(entity: &EntityType) -> Option<(&str, &'static str)> {
+  let (base, marker) = match entity {
+    EntityType::RotatedDimension(dim) => (&dim.dimension_base, "AcDbAlignedDimension"),
+    EntityType::RadialDimension(dim) => (&dim.dimension_base, "AcDbRadialDimension"),
+    EntityType::DiameterDimension(dim) => (&dim.dimension_base, "AcDbDiametricDimension"),
+    EntityType::AngularThreePointDimension(dim) => {
+      (&dim.dimension_base, "AcDb3PointAngularDimension")
+    }
+    EntityType::OrdinateDimension(dim) => (&dim.dimension_base, "AcDbOrdinateDimension"),
+    _ => return None,
+  };
+  Some((&base.block_name, marker))
+}
+
 // Объединяем обычные и дополнительные записи до разделения на вкладки.
 // Пропущенные библиотекой объекты остаются в той же последовательности, что и в DXF.
 fn sources<'a>(raw: &'a RawDxf, key: &str, entities: Vec<&'a Entity>) -> Vec<Ordered<'a>> {
@@ -72,13 +88,18 @@ fn sources<'a>(raw: &'a RawDxf, key: &str, entities: Vec<&'a Entity>) -> Vec<Ord
       continue;
     }
     attributes = 0;
+    let dimension = if kind == "DIMENSION" {
+      extras.next()
+    } else {
+      None
+    };
     let source = if matches!(kind, "HATCH" | "ARC_DIMENSION") {
       extras.next().map(Source::Extra)
     } else {
       let metadata = match kind {
         "MTEXT" => mtexts.next(),
         "WIPEOUT" => wipeouts.next(),
-        _ => None,
+        _ => dimension,
       };
       while cursor < used.len() && used[cursor] {
         cursor += 1;
@@ -96,6 +117,18 @@ fn sources<'a>(raw: &'a RawDxf, key: &str, entities: Vec<&'a Entity>) -> Vec<Ord
         if !same_kind || used[i] {
           return None;
         }
+        if let Some(record) = dimension
+          && (!key.is_empty() || entry.handle == 0)
+        {
+          let (_, marker) = dimension_info(&entity.specific)?;
+          if !record
+            .pairs
+            .iter()
+            .any(|(code, value)| *code == 100 && value == marker)
+          {
+            return None;
+          }
+        }
         if let EntityType::Insert(insert) = &entity.specific {
           attributes = insert.attributes().count();
         }
@@ -107,7 +140,9 @@ fn sources<'a>(raw: &'a RawDxf, key: &str, entities: Vec<&'a Entity>) -> Vec<Ord
       })
     };
     order.push(Ordered {
-      source: source.unwrap_or(Source::Missing(kind)),
+      source: source
+        .or_else(|| dimension.map(Source::Extra))
+        .unwrap_or(Source::Missing(kind)),
       entry: Some(entry),
       handle: entry.handle,
     });
@@ -513,6 +548,11 @@ impl Builder<'_> {
       return;
     }
     let style = self.style(&entity.common, metadata, parent, diagnostic);
+    if let Some((name, _)) = dimension_info(&entity.specific) {
+      let name = metadata.and_then(|record| record.text(2)).unwrap_or(name);
+      self.dimension(name, transform, &style, depth);
+      return;
+    }
     let elevation_style = style.clone();
     let starts = (
       self.geometry.len(),
@@ -681,21 +721,6 @@ impl Builder<'_> {
           );
         }
       }
-      EntityType::RotatedDimension(dimension) => {
-        self.dimension(&dimension.dimension_base, transform, &style, depth)
-      }
-      EntityType::RadialDimension(dimension) => {
-        self.dimension(&dimension.dimension_base, transform, &style, depth)
-      }
-      EntityType::DiameterDimension(dimension) => {
-        self.dimension(&dimension.dimension_base, transform, &style, depth)
-      }
-      EntityType::AngularThreePointDimension(dimension) => {
-        self.dimension(&dimension.dimension_base, transform, &style, depth)
-      }
-      EntityType::OrdinateDimension(dimension) => {
-        self.dimension(&dimension.dimension_base, transform, &style, depth)
-      }
       EntityType::Leader(leader) => {
         let mut style = style;
         style.diagnostic = false;
@@ -854,33 +879,19 @@ impl Builder<'_> {
     }
   }
 
-  fn block(
-    &mut self,
-    name: &str,
-    transform: Transform3,
-    style: &EntityStyle,
-    depth: usize,
-    diagnostic: bool,
-  ) {
-    if let Some(block) = self.blocks.get(&name_key(name)) {
-      self.contents(&block.sources, transform, Some(style), depth, diagnostic);
-    } else {
-      self.warning(&format!("Отсутствует блок {}", name));
-    }
-  }
-
-  fn dimension(
-    &mut self,
-    dimension: &dxf::entities::DimensionBase,
-    transform: Transform3,
-    style: &EntityStyle,
-    depth: usize,
-  ) {
+  fn dimension(&mut self, name: &str, transform: Transform3, style: &EntityStyle, depth: usize) {
     // Сохранённый блок размера содержит точную графику, стрелки и оформленный текст CAD.
-    if dimension.block_name.is_empty() {
+    if name.trim().is_empty() {
       self.warning("Размер не содержит графического блока");
+    } else if let Some(block) = self.blocks.get(&name_key(name)) {
+      let before = self.appearance.draw_steps.len();
+      let missing = self.unsupported;
+      self.contents(&block.sources, transform, Some(style), depth + 1, false);
+      if self.appearance.draw_steps.len() == before && self.unsupported == missing {
+        self.warning(&format!("Пустой графический блок размера {name}"));
+      }
     } else {
-      self.block(&dimension.block_name, transform, style, depth + 1, false);
+      self.warning(&format!("Отсутствует графический блок размера {name}"));
     }
   }
 
@@ -1034,6 +1045,11 @@ impl Builder<'_> {
       is_visible: record.integer(60, 0) == 0,
       ..Default::default()
     };
+    if record.kind == "DIMENSION" {
+      common.line_type_name = record.text(6).unwrap_or("BYLAYER").to_owned();
+      common.line_type_scale = record.number(48, 1.0);
+      common.lineweight_enum_value = record.integer(370, 0) as i16;
+    }
     let index = record.integer(62, 256);
     common.color = match index {
       0 => dxf::Color::by_block(),
@@ -1046,12 +1062,8 @@ impl Builder<'_> {
     if record.text(420).is_some() && record.integer(420, 0) == 0 {
       style.color = Color32::from_rgba_unmultiplied(0, 0, 0, style.color.a());
     }
-    if record.kind == "ARC_DIMENSION" {
-      if let Some(name) = record.text(2) {
-        self.block(name, transform, &style, depth + 1, false);
-      } else {
-        self.warning("Дуговой размер не содержит графического блока");
-      }
+    if matches!(record.kind.as_str(), "ARC_DIMENSION" | "DIMENSION") {
+      self.dimension(record.text(2).unwrap_or(""), transform, &style, depth);
       return;
     }
     let result = crate::hatch::decode(record);
