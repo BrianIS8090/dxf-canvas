@@ -203,13 +203,7 @@ impl DxfCanvasApp {
   }
 
   fn transform(&self, canvas_rect: Rect) -> ViewTransform {
-    ViewTransform {
-      scale: self.zoom,
-      origin: egui::pos2(
-        canvas_rect.center().x - self.view_center.x as f32 * self.zoom,
-        canvas_rect.center().y + self.view_center.y as f32 * self.zoom,
-      ),
-    }
+    ViewTransform::centered(self.zoom, canvas_rect.center(), self.view_center)
   }
 
   fn focus_requested_finding(&mut self, canvas_rect: Rect) {
@@ -646,16 +640,10 @@ impl DxfCanvasApp {
       return;
     }
 
-    let center = canvas_rect.center();
-    let world_under_pointer = Point::new(
-      self.view_center.x + ((pointer.x - center.x) / old_zoom) as f64,
-      self.view_center.y - ((pointer.y - center.y) / old_zoom) as f64,
-    );
+    let world_under_pointer = self.transform(canvas_rect).screen_to_world(pointer);
     self.zoom = new_zoom;
-    self.view_center = Point::new(
-      world_under_pointer.x - ((pointer.x - center.x) / new_zoom) as f64,
-      world_under_pointer.y + ((pointer.y - center.y) / new_zoom) as f64,
-    );
+    self.view_center = ViewTransform::centered(new_zoom, pointer, world_under_pointer)
+      .screen_to_world(canvas_rect.center());
   }
 
   fn remove_item(&mut self, index: usize) {
@@ -845,8 +833,13 @@ fn draw_item(
   crate::cad_render::paint(painter, item, transform);
 
   let screen_left = item_screen_rect(item, transform).left_top();
+  let title = if item.units.is_known() {
+    item.name.clone()
+  } else {
+    format!("{} · единицы не заданы", item.name)
+  };
   let galley = painter.layout(
-    item.name.clone(),
+    title,
     FontId::new(font_size, FontFamily::Proportional),
     Palette::get(painter.ctx()).text,
     (canvas_rect.width() - 22.0).max(1.0),
@@ -941,7 +934,7 @@ fn item_screen_rect(item: &DrawingItem, transform: ViewTransform) -> Rect {
 }
 
 fn selection_handles(item: &DrawingItem, transform: ViewTransform) -> [(ResizeCorner, Pos2); 4] {
-  let padding = 5.0 / (item.scale * transform.scale as f64).max(1.0e-12);
+  let padding = 5.0 / transform.local_scale(item).max(1.0e-12);
   let min = Point::new(item.bounds.min.x - padding, item.bounds.min.y - padding);
   let max = Point::new(item.bounds.max.x + padding, item.bounds.max.y + padding);
   [
@@ -954,10 +947,11 @@ fn selection_handles(item: &DrawingItem, transform: ViewTransform) -> [(ResizeCo
 }
 
 fn rotation_handle(item: &DrawingItem, transform: ViewTransform) -> (Pos2, Pos2) {
-  let handles = selection_handles(item, transform);
-  let anchor = handles[1].1.lerp(handles[3].1, 0.5);
-  let direction = handles[1].1 - handles[0].1;
-  (anchor, anchor + direction.normalized() * 32.0)
+  let edge = Point::new(item.bounds.max.x, item.bounds.center().y);
+  let axis = item.rotation.apply(Point::new(1.0, 0.0));
+  let direction = egui::vec2(axis.x as f32, -axis.y as f32);
+  let anchor = transform.world_to_screen(item.world_point(edge)) + direction * 5.0;
+  (anchor, anchor + direction * 32.0)
 }
 
 fn rotation_handle_at(item: &DrawingItem, transform: ViewTransform, pointer: Pos2) -> bool {
@@ -1017,7 +1011,7 @@ fn hit_test_items(items: &[DrawingItem], transform: ViewTransform, pointer: Pos2
     .rev()
     .find(|(_, item)| {
       let local = item.local_point(transform.screen_to_world(pointer));
-      let pad = 5.0 / (item.scale * transform.scale as f64).max(1.0e-12);
+      let pad = 5.0 / transform.local_scale(item).max(1.0e-12);
       local.x >= item.bounds.min.x - pad
         && local.x <= item.bounds.max.x + pad
         && local.y >= item.bounds.min.y - pad
@@ -1209,6 +1203,72 @@ mod tests {
       ));
     app.diagnostics.toggle(&app.items);
     app
+  }
+
+  #[test]
+  fn geometry_view_keeps_small_details_at_million_mm_and_snaps_to_each_end() {
+    let mut app = focus_test_app();
+    let start = Point::new(1_000_000.0, 1_000_000.0);
+    let end = Point::new(1_000_000.02, 1_000_000.0);
+    let mut drawing = item("large.dxf", Point::default());
+    drawing.units = crate::geometry::LengthUnit::from_dxf_code(4);
+    drawing.bounds.max = end;
+    drawing.primitives.push(Primitive::Path {
+      points: vec![start, end],
+      closed: false,
+      curves: vec![crate::geometry::MeasureCurve::Line { start, end }],
+    });
+    app.items = vec![drawing];
+    app.view_center = start;
+    app.zoom = 1000.0;
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0));
+    let view = app.transform(rect);
+    let a = view.world_to_screen(start);
+    let b = view.world_to_screen(end);
+    assert!((a.distance(b) - 20.0).abs() <= 0.5, "{a:?} → {b:?}");
+    assert!(a.distance(rect.center()) < 0.01);
+    for (point, screen) in [(start, a), (end, b)] {
+      assert!(distance(view.screen_to_world(screen), point) < 1.0e-7);
+      let snap = crate::measurement::snap_point(&app.items, view, screen, None).unwrap();
+      assert_eq!(snap.point, point);
+      assert_eq!(hit_test_items(&app.items, view, screen), Some(0));
+      app.zoom_at(screen, rect, 1.7);
+      assert!(app.transform(rect).world_to_screen(point).distance(screen) < 0.01);
+      app.zoom = 1000.0;
+      app.view_center = start;
+    }
+  }
+
+  #[test]
+  fn geometry_units_switch_keeps_center_scale_and_screen_handles() {
+    let mut drawing = item("units.dxf", Point::new(41.0, -3.0));
+    drawing.scale = 1.8;
+    drawing.rotation = crate::geometry::Rotation::new(0.43);
+    let center = drawing.world_point(drawing.bounds.center());
+    let view = ViewTransform::centered(10.0, egui::pos2(400.0, 300.0), center);
+    for (code, factor) in [(1, 25.4), (4, 1.0), (13, 0.001), (0, 1.0)] {
+      drawing.set_units_keeping_center(crate::geometry::LengthUnit::from_dxf_code(code));
+      assert_eq!(drawing.units.dxf_code(), code);
+      assert_eq!(drawing.units.is_known(), code != 0);
+      assert_eq!(drawing.scale, 1.8);
+      assert_eq!(drawing.world_scale(), 1.8 * factor);
+      assert!(distance(drawing.world_point(drawing.bounds.center()), center) < 1.0e-9);
+      let top = Point::new(drawing.bounds.min.x, drawing.bounds.max.y);
+      let actual = view.world_to_screen(drawing.world_point(top));
+      let handle = selection_handles(&drawing, view)[0].1;
+      assert!((actual.distance(handle) - 5.0 * 2.0_f32.sqrt()).abs() < 0.01);
+      let edge = Point::new(drawing.bounds.max.x, drawing.bounds.center().y);
+      let view =
+        ViewTransform::centered(1000.0, egui::pos2(400.0, 300.0), drawing.world_point(edge));
+      for (offset, expected) in [(4.0, Some(0)), (6.0, None)] {
+        let local = Point::new(edge.x + offset / view.local_scale(&drawing), edge.y);
+        let screen = view.world_to_screen(drawing.world_point(local));
+        assert_eq!(
+          hit_test_items(std::slice::from_ref(&drawing), view, screen),
+          expected
+        );
+      }
+    }
   }
 
   #[test]
@@ -1494,10 +1554,7 @@ mod tests {
             draw_item(
               ui.painter(),
               &drawing,
-              ViewTransform {
-                scale: view_scale,
-                origin: egui::pos2(100.0, 400.0),
-              },
+              ViewTransform::new(view_scale, egui::pos2(100.0, 400.0)),
               Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)),
               false,
               font_size,

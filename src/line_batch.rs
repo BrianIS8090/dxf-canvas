@@ -1,7 +1,34 @@
+use crate::geometry::Point;
 use eframe::egui::{
   self,
   epaint::{Mesh, Shape, tessellator::Path},
 };
+
+/// Доли исходной длины в начале и конце видимого участка, в том числе для штриховки.
+pub fn clip_line(a: Point, b: Point, rect: egui::Rect) -> Option<(f64, f64)> {
+  let mut low = 0.0_f64;
+  let mut high = 1.0_f64;
+  for (a, b, min, max) in [
+    (a.x, b.x, rect.min.x as f64, rect.max.x as f64),
+    (a.y, b.y, rect.min.y as f64, rect.max.y as f64),
+  ] {
+    let delta = b - a;
+    if delta.abs() < 1.0e-12 {
+      if a < min || a > max {
+        return None;
+      }
+    } else {
+      let start = (min - a) / delta;
+      let end = (max - a) / delta;
+      low = low.max(start.min(end));
+      high = high.min(start.max(end));
+      if high < low {
+        return None;
+      }
+    }
+  }
+  Some((low, high))
+}
 
 /// Объединяет соседние прямые; кривые и тексты сохраняют свой порядок отрисовки.
 pub struct LineBatch<'a> {
@@ -23,7 +50,28 @@ impl<'a> LineBatch<'a> {
     }
   }
 
+  pub fn projected_line(&mut self, [a, b]: [Point; 2], stroke: egui::Stroke) {
+    // Дальние концы могут находиться в миллиардах пикселей от центра вида.
+    // Сначала обрезаем отрезок, иначе пропадает даже заметное смещение линии.
+    let Some((start, end)) = clip_line(a, b, self.clip_rect().expand(3.0)) else {
+      return;
+    };
+    let at = |t| Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t).to_pos2();
+    self.line([at(start), at(end)], stroke);
+  }
+
   pub fn line(&mut self, points: [egui::Pos2; 2], stroke: egui::Stroke) {
+    if !points.iter().all(|p| p.is_finite()) {
+      return;
+    }
+    if points[0] == points[1] {
+      self.push(Shape::circle_filled(
+        points[0],
+        stroke.width * 0.5,
+        stroke.color,
+      ));
+      return;
+    }
     self.path.clear();
     self.path.add_line_segment(points);
     self

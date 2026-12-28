@@ -190,6 +190,27 @@ mod tests {
   }
 
   #[test]
+  fn geometry_layout_uses_millimeters_for_known_units() {
+    let mut inch = item("inch.dxf", 2.0, 1.0);
+    inch.units = crate::geometry::LengthUnit::from_dxf_code(1);
+    let mut mm = item("mm.dxf", 50.8, 25.4);
+    mm.units = crate::geometry::LengthUnit::from_dxf_code(4);
+    assert_eq!(inch.placed_bounds(), mm.placed_bounds());
+    assert_eq!(
+      inch.world_point(Point::new(2.0, 1.0)),
+      Point::new(50.8, 25.4)
+    );
+    place_new_item(&mut inch, std::slice::from_ref(&mm));
+    assert!(inch.placed_bounds().min.x > mm.placed_bounds().max.x);
+    let mut items = [inch, mm];
+    arrange(&mut items, 1.5).unwrap();
+    for drawing in items {
+      assert!((drawing.placed_bounds().width() - 50.8).abs() < 1.0e-9);
+      assert_eq!(drawing.scale, 1.0);
+    }
+  }
+
+  #[test]
   fn arrangement_does_not_overlap_objects() {
     let mut items = vec![
       item("large.dxf", 1200.0, 900.0),

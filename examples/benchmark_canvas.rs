@@ -102,11 +102,12 @@ fn main() {
   }
   let context = egui::Context::default();
   let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2200.0, 1200.0));
-  let mut center = item.bounds.center();
-  let mut fit = (2100.0 / item.bounds.width()).min(1100.0 / item.bounds.height()) as f32;
+  let bounds = item.placed_bounds();
+  let mut center = bounds.center();
+  let mut fit = (2100.0 / bounds.width()).min(1100.0 / bounds.height()) as f32;
   if view_mode == "detail" {
     fit *= 4.0;
-    center.y = item.bounds.min.y + item.bounds.height() * 0.25;
+    center.y = bounds.min.y + bounds.height() * 0.25;
   }
   let mut frame_times = Vec::new();
   let mut paint_times = Vec::new();
@@ -121,13 +122,11 @@ fn main() {
       } else {
         1.0 + (i % 12) as f32 * 0.025
       };
-    let view = geometry::ViewTransform {
+    let view = geometry::ViewTransform::centered(
       scale,
-      origin: egui::pos2(
-        1100.0 - center.x as f32 * scale + (i % 7) as f32 * 2.0,
-        600.0 + center.y as f32 * scale,
-      ),
-    };
+      rect.center() + egui::vec2((i % 7) as f32 * 2.0, 0.0),
+      center,
+    );
     let start = Instant::now();
     let mut output = context.run_ui(
       egui::RawInput {

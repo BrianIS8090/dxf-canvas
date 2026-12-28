@@ -572,10 +572,7 @@ mod tests {
         &item,
         &report.findings[0],
         0,
-        ViewTransform {
-          scale: 1.0,
-          origin: egui::pos2(0.0, 1800.0),
-        },
+        ViewTransform::new(1.0, egui::pos2(0.0, 1800.0)),
         Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 800.0)),
       );
     });

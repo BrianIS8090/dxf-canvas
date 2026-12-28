@@ -1200,8 +1200,11 @@ impl DxfCanvasApp {
                 if ui
                   .button(label)
                   .on_hover_text(format!(
-                    "Начало X {:.3}, Y {:.3}\nКонец X {:.3}, Y {:.3}",
-                    start.x, start.y, end.x, end.y
+                    "Начало {} {}\nКонец {} {}",
+                    origin::coordinates(start, item.units),
+                    item.units.label(),
+                    origin::coordinates(end, item.units),
+                    item.units.label()
                   ))
                   .clicked()
                 {

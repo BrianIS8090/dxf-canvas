@@ -23,7 +23,8 @@ pub(super) fn paint_alignment(
   } else {
     palette.muted
   };
-  let screen = |p| view.world_to_screen(item.world_point(p)) + delta;
+  let moved = ViewTransform::centered(view.scale, end, item.world_point(anchor));
+  let screen = |p| moved.world_to_screen(item.world_point(p));
   if delta.length() > 1.0 {
     painter.line_segment([start, end], Stroke::new(1.2, color));
   }
@@ -289,7 +290,11 @@ pub(super) fn paint_source(painter: &egui::Painter, item: &DrawingItem, view: Vi
       painter,
       pos + egui::vec2(9.0, 10.0),
       Align2::LEFT_TOP,
-      &format!("{label} · X {:.3} · Y {:.3}", p.x, p.y),
+      &format!(
+        "{label} · {} {}",
+        origin::coordinates(p, item.units),
+        item.units.label()
+      ),
       palette.text,
     );
   }

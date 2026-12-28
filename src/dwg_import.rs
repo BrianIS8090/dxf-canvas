@@ -270,15 +270,10 @@ mod tests {
             eframe::egui::Pos2::ZERO,
             eframe::egui::vec2(1280.0, 820.0),
           );
-          let scale = (1180.0 / item.bounds.width()).min(720.0 / item.bounds.height()) as f32;
-          let center = item.bounds.center();
-          let view = crate::geometry::ViewTransform {
-            scale,
-            origin: eframe::egui::pos2(
-              640.0 - center.x as f32 * scale,
-              410.0 + center.y as f32 * scale,
-            ),
-          };
+          let bounds = item.placed_bounds();
+          let scale = (1180.0 / bounds.width()).min(720.0 / bounds.height()) as f32;
+          let view =
+            crate::geometry::ViewTransform::centered(scale, rect.center(), bounds.center());
           let mut output = context.run_ui(
             eframe::egui::RawInput {
               screen_rect: Some(rect),

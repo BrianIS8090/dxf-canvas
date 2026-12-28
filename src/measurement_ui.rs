@@ -52,18 +52,25 @@ pub fn paint_dimension(
       let arrow_sign = if outside { -1.0 } else { 1.0 };
       arrow(painter, da, direction * arrow_sign, color);
       arrow(painter, db, -direction * arrow_sign, color);
-      da.lerp(db, 0.5) + Vec2::new(0.0, -font_size * 0.8 - 4.0)
+      let middle = Point::new(
+        (start.x + end.x) * 0.5 + normal.x * offset,
+        (start.y + end.y) * 0.5 + normal.y * offset,
+      );
+      screen(middle) + Vec2::new(0.0, -font_size * 0.8 - 4.0)
     }
     DimensionKind::Round { curve, diameter } => {
       let center = screen(curve.center);
       let label = screen(dimension.label);
       center_mark(painter, center, color);
       if diameter {
-        let direction = unit(label - center);
-        let radius = (curve.radius * item.scale * transform.scale as f64) as f32;
-        let a = center - direction * radius;
-        let b = center + direction * radius;
-        let outside = radius * 2.0 < 65.0;
+        let edge = curve.nearest(dimension.label);
+        let a = screen(Point::new(
+          2.0 * curve.center.x - edge.x,
+          2.0 * curve.center.y - edge.y,
+        ));
+        let b = screen(edge);
+        let direction = unit(b - a);
+        let outside = curve.radius * transform.local_scale(item) * 2.0 < 65.0;
         let extra = if outside { 14.0 } else { 0.0 };
         painter.line_segment([a - direction * extra, b + direction * extra], stroke);
         painter.line_segment([b, label], stroke);
@@ -251,10 +258,7 @@ mod tests {
         ui.painter(),
         &dimension,
         &item,
-        ViewTransform {
-          scale: 2.0,
-          origin: egui::pos2(0.0, 400.0),
-        },
+        ViewTransform::new(2.0, egui::pos2(0.0, 400.0)),
         16.0,
         false,
       );
