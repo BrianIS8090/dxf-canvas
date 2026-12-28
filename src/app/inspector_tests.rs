@@ -316,6 +316,244 @@ fn inspector_project_menu_accessible_on_an_empty_canvas_in_each_theme() {
 }
 
 #[test]
+fn inspector_complete_toolbar_and_active_card_are_reachable_without_resizing() {
+  for size in [LOW, Vec2::new(1280.0, 820.0)] {
+    let mut app = example();
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    app.needs_fit = true;
+    let click = |app: &mut DxfCanvasApp, label| tests::click_in(app, &context, size, label, true);
+    let controls = |app: &mut DxfCanvasApp, labels: &[&str]| {
+      let _ = tests::render(app, &context, size, vec![], true);
+      let output = tests::render(app, &context, size, vec![], true);
+      for &label in labels {
+        let point = context
+          .data_mut(|data| data.get_temp::<Rect>(egui::Id::new(("control", label))))
+          .map(|rect| rect.center())
+          .or_else(|| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+              egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+              }
+              _ => None,
+            })
+          })
+          .unwrap_or_else(|| panic!("В окне {size:?} потерялась команда «{label}»"));
+        assert!(
+          Rect::from_min_size(Pos2::ZERO, size).contains(point),
+          "{label} — {point:?}"
+        );
+        eprintln!("{size:?} · {label} — {point:?}");
+      }
+    };
+    controls(
+      &mut app,
+      &[
+        "Холст",
+        "Добавить файлы",
+        "Вписать всё",
+        "Разложить",
+        "Площадь",
+        "Отменить",
+        "Размеры: 1",
+        "Боковая панель",
+        "Проверить",
+        "Файлы",
+        "Слои",
+        "Проверка",
+        "Модель",
+        "Свойства",
+        "Единицы · мм",
+      ],
+    );
+    click(&mut app, "Свойства");
+    controls(&mut app, &["Измерить область"]);
+    click(&mut app, "Измерить область");
+    assert_eq!(app.measurements.tool, Tool::Region);
+    click(&mut app, "Отдельный контур");
+    assert!(app.measurements.contour_only);
+    click(&mut app, "Выбор");
+    assert_eq!(app.measurements.tool, Tool::Select);
+    click(&mut app, "Проверка");
+    controls(
+      &mut app,
+      &[
+        "Деталь",
+        "План",
+        "Все видимые файлы",
+        "Целиком",
+        "Область на экране",
+        "Запустить проверку",
+      ],
+    );
+  }
+}
+
+#[test]
+fn inspector_disabled_model_keeps_its_reason_and_never_replaces_a_sheet() {
+  let mut app = plate(
+    4,
+    concat!(
+      "0\nCIRCLE\n8\nPAPER\n67\n1\n410\nСборка\n10\n0\n20\n0\n40\n20\n",
+      "0\nVIEWPORT\n67\n1\n410\nВид\n",
+    ),
+  );
+  let context = egui::Context::default();
+  configure_fonts_and_style(&context);
+  assert_eq!(app.items[0].appearance.spaces.active, 1);
+  click_label(&mut app, &context, 760.0, "Лист · Сборка");
+  let menu = screen(&mut app, &context).join("\n");
+  assert!(
+    menu.contains("Модель · недоступна") && menu.contains("Лист · Вид · недоступен"),
+    "{menu}"
+  );
+  click_label(&mut app, &context, 760.0, "Модель · недоступна");
+  assert_eq!(app.items[0].appearance.spaces.active, 1);
+  assert!(
+    app.items[0].appearance.spaces.items[0]
+      .warnings
+      .iter()
+      .any(|s| s.contains("геометрии"))
+  );
+}
+
+#[test]
+fn inspector_small_dimensions_and_missing_geometry_remain_legible() {
+  let mut app = plate(
+    4,
+    concat!(
+      "0\nLWPOLYLINE\n8\nCUT\n90\n4\n70\n1\n",
+      "10\n0\n20\n0\n10\n0.02\n20\n0\n10\n0.02\n20\n100\n10\n0\n20\n100\n",
+    ),
+  );
+  let context = egui::Context::default();
+  configure_fonts_and_style(&context);
+  let before = screen(&mut app, &context).join("\n");
+  assert!(before.contains("0.02 × 100.0 мм"), "{before}");
+  app.items[0].unsupported_entities = 2;
+  app.workspace.properties_open = true;
+  app.diagnostics.toggle(&app.items);
+  app.diagnostics.options.area = Some(app.items[0].placed_bounds());
+  app
+    .diagnostics
+    .set_filter(Some(crate::diagnostics::IssueKind::Duplicate));
+  assert_eq!(app.diagnostics.navigation_position().1, 0);
+  let count = app.diagnostics.reports[0].findings.len();
+  assert!(count > 0);
+  let text = screen(&mut app, &context).join("\n");
+  assert!(
+    text.contains(&format!("Проверка неполная · замечаний {count}")),
+    "{text}"
+  );
+  assert!(
+    text.contains("закреплённая область") && text.contains("Не показано сущностей"),
+    "{text}"
+  );
+}
+
+#[test]
+fn inspector_dimension_menu_clears_and_restores_all_spaces_in_a_low_window() {
+  let mut app = example();
+  let context = egui::Context::default();
+  configure_fonts_and_style(&context);
+  region(&mut app, 25.0);
+  app.switch_space(0, 1).unwrap();
+  for label in ["Размеры: 1", "Убрать все размеры…", "Очистить"] {
+    tests::click_in(&mut app, &context, LOW, label, true);
+  }
+  assert!(app.measurements.completed.is_empty());
+  assert!(app.inactive_dimensions.is_empty());
+  tests::click_in(&mut app, &context, LOW, "Отменить", true);
+  assert_eq!(app.measurements.completed.len(), 1);
+  assert_eq!(app.dimensions_for_space(0, 0).count(), 1);
+  for label in ["Холст", "Очистить холст…"] {
+    tests::click_in(&mut app, &context, LOW, label, true);
+  }
+  assert!(app.workspace.clear_target.is_some());
+  press(&mut app, &context, egui::Key::Escape, Modifiers::NONE);
+  assert!(app.workspace.clear_target.is_none());
+  assert_eq!(app.items.len(), 2);
+}
+
+#[test]
+fn inspector_card_and_check_fit_with_long_space_names_in_both_themes() {
+  let context = egui::Context::default();
+  configure_fonts_and_style(&context);
+  for dark in [false, true] {
+    crate::theme::apply(&context, dark);
+    let mut app = example();
+    app.switch_space(0, 1).unwrap();
+    let long = "ОченьДлинноеНазваниеБезПробелов".repeat(8);
+    app.items[0].name.clone_from(&long);
+    app.items[0].appearance.spaces.items[1]
+      .name
+      .clone_from(&long);
+    region(&mut app, 10.0);
+    app.workspace.properties_open = true;
+    app.diagnostics.toggle(&app.items);
+    app.diagnostics.options.file = Some(0);
+    for tab in [InspectorTab::Files, InspectorTab::Check] {
+      for width in [240.0, 280.0, 440.0] {
+        let mut used = 0.0;
+        let mut output = context.run_ui(
+          egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 1800.0))),
+            ..Default::default()
+          },
+          |ui| {
+            ui.set_width(width);
+            if tab == InspectorTab::Check {
+              app.check_panel(ui);
+            } else {
+              app.files_panel(ui);
+            }
+            used = ui.min_rect().width();
+          },
+        );
+        output.textures_delta.clear();
+        assert!(
+          used <= width + 1.0,
+          "Ширина {width} выросла до {used}, проверка {}, тема {dark}",
+          tab == InspectorTab::Check
+        );
+      }
+    }
+  }
+}
+
+#[test]
+fn inspector_layer_isolation_recovery_and_search_keys_work_at_minimum_size() {
+  let mut app = crate::app::visibility_tests::distant_hidden_app();
+  let context = egui::Context::default();
+  configure_fonts_and_style(&context);
+  let click = |app: &mut DxfCanvasApp, label| tests::click_in(app, &context, LOW, label, true);
+  click(&mut app, "Слои");
+  click(&mut app, "Поиск слоя");
+  let _ = tests::render(
+    &mut app,
+    &context,
+    LOW,
+    vec![egui::Event::Text("CUT".into())],
+    true,
+  );
+  assert_eq!(app.layer_filter, "CUT");
+  press(&mut app, &context, egui::Key::A, Modifiers::NONE);
+  assert_eq!(app.measurements.tool, Tool::Select);
+  press(&mut app, &context, egui::Key::Escape, Modifiers::NONE);
+  click(&mut app, "Только");
+  assert!(app.items[0].appearance.layer_isolation.is_some());
+  click(&mut app, "Выйти из изоляции слоя");
+  assert!(app.items[0].appearance.layer_isolation.is_none());
+  click(&mut app, "Ни одного");
+  assert!(app.world_bounds.is_none());
+  click(&mut app, "Боковая панель");
+  click(&mut app, "Открыть слои");
+  assert!(app.workspace.inspector_visible && app.workspace.tab == InspectorTab::Layers);
+  click(&mut app, "Все");
+  assert!(app.world_bounds.is_some());
+}
+
+#[test]
 fn inspector_region_preview_and_projected_height_are_specific_to_the_active_file() {
   let mut app = example();
   let context = egui::Context::default();

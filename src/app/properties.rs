@@ -39,7 +39,11 @@ pub(super) fn space_picker(ui: &mut egui::Ui, item: &DrawingItem, index: usize) 
         let mut label = space_name(info);
         let mut hint = label.clone();
         if !info.available {
-          label.push_str(" · недоступно");
+          label.push_str(if info.is_model {
+            " · недоступна"
+          } else {
+            " · недоступен"
+          });
           hint.push_str("\nНет доступной для показа геометрии.");
         }
         if info.unsupported_entities > 0 {
@@ -222,14 +226,16 @@ impl DxfCanvasApp {
   }
 }
 
-fn number(value: f64) -> String {
+pub(super) fn dimension(value: f64) -> String {
   if value != 0.0 && !(0.000001..1.0e10).contains(&value.abs()) {
-    return format!("{value:.6e}").replace('.', ",");
+    return format!("{value:.6e}");
   }
-  format!("{value:.6}")
-    .trim_end_matches('0')
-    .trim_end_matches('.')
-    .replace('.', ",")
+  // Сохраняем привычную запись целых размеров, мелкие участки не округляем до нуля.
+  let mut text = format!("{value:.6}");
+  while text.ends_with('0') && !text.ends_with(".0") {
+    text.pop();
+  }
+  text
 }
 
 fn region_summary(
@@ -321,7 +327,9 @@ pub(super) fn show(
   ui.small(format!(
     "Файл №{} · Поворот {}°",
     index + 1,
-    number(item.rotation.radians().to_degrees())
+    dimension(item.rotation.radians().to_degrees())
+      .trim_end_matches(".0")
+      .replace('.', ",")
   ));
   ui.small(format!(
     "Элементов {} · Слоёв {}",
