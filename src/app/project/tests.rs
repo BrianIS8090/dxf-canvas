@@ -126,6 +126,48 @@ fn restore(app: &mut DxfCanvasApp, path: &Path) -> Result<(), String> {
 }
 
 #[test]
+fn ellipse_manual_units_remeasure_active_and_inactive_spaces_after_project_restore() {
+  let directory = tempfile::tempdir().unwrap();
+  let drawing = directory.path().join("Два овала.dxf");
+  let project = directory.path().join("Овалы.dxfcanvas");
+  let curve = "10\n0\n20\n0\n11\n1\n21\n0\n40\n0.5\n41\n0\n42\n6.283185307179586\n";
+  fs::write(
+    &drawing,
+    format!(
+      "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n0\n0\nENDSEC\n\
+       0\nSECTION\n2\nENTITIES\n0\nELLIPSE\n{curve}\
+       0\nELLIPSE\n67\n1\n410\nФасад\n{curve}0\nENDSEC\n0\nEOF\n"
+    ),
+  )
+  .unwrap();
+  let mut app = focus_test_app();
+  app.items = vec![crate::dxf_import::load_dxf(&drawing).unwrap()];
+  app.measurements.completed.clear();
+  app.selected_item = Some(0);
+  app.workspace.layer_owner = Some(0);
+  app.change_units(0, LengthUnit::from_dxf_code(6));
+  app.switch_space(0, 1).unwrap();
+  save(&app, &project).unwrap();
+  let mut reopened = focus_test_app();
+  restore(&mut reopened, &project).unwrap();
+  assert_eq!(reopened.items[0].appearance.spaces.active, 1);
+  for space in [1, 0, 1] {
+    reopened.switch_space(0, space).unwrap();
+    let item = &reopened.items[0];
+    assert_eq!(item.units.dxf_code(), 6);
+    assert_eq!(item.appearance.spaces.source_units.dxf_code(), 0);
+    let result = crate::region::measure_contour(item, Point::default()).unwrap();
+    assert!(
+      (result.area - std::f64::consts::FRAC_PI_2).abs() < 1e-9,
+      "S = {}",
+      result.area
+    );
+    assert!((result.perimeter - 4.844224110274).abs() < 1e-8);
+    assert!(result.approximate);
+  }
+}
+
+#[test]
 fn roundtrip_preserves_names_placement_masks_source_units_and_dimensions_of_each_sheet() {
   let directory = tempfile::tempdir().unwrap();
   let path = directory.path().join("Вид.dxfcanvas");

@@ -533,6 +533,100 @@ fn assert_full_ellipse(item: &DrawingItem) {
 }
 
 #[test]
+fn ellipse_manual_units_remeasure_area_and_length_without_densifying_small_curves() {
+  let declared = imported(vec![ellipse(1.0, 0.5, TAU)], None, Units::Meters);
+  let expected = measure_region(&declared, Point::default()).unwrap();
+  for radius in [1.0, 0.2] {
+    let mut item = imported(vec![ellipse(radius, 0.5, TAU)], None, Units::Unitless);
+    let before = path(&item, 0).0.len();
+    assert!(before <= 73);
+    for code in [6, 4, 1, 0, 6] {
+      item.set_units_keeping_center(LengthUnit::from_dxf_code(code));
+      let result = measure_region(&item, Point::default()).unwrap();
+      assert!(result.approximate);
+      let area = result.area / radius.powi(2);
+      let perimeter = result.perimeter / radius;
+      assert!((area - PI * 0.5).abs() < 1e-9, "S = {area}");
+      assert!((perimeter - 4.844224110274).abs() < 1e-8, "P = {perimeter}");
+      assert!((area - expected.area).abs() < 1e-9);
+      assert!((perimeter - expected.perimeter).abs() < 1e-8);
+      assert_eq!(path(&item, 0).0.len(), before);
+    }
+  }
+}
+
+#[test]
+fn ellipse_manual_units_measure_each_orientation_of_a_composite_boundary() {
+  for classic in [true, false] {
+    for sign in [1.0, -1.0] {
+      let mut halves = polyline_halves(classic, sign, 0.5);
+      // Обе дуги идут из левой вершины в правую. Вторая проходится против своей записи.
+      halves[1] = polyline_halves(classic, -sign, 0.5).remove(0);
+      let mut item = imported(
+        halves,
+        Some(Insert {
+          name: "Oval".into(),
+          rotation: 32.0,
+          x_scale_factor: -2.0,
+          ..Default::default()
+        }),
+        Units::Unitless,
+      );
+      item.set_units_keeping_center(LengthUnit::from_dxf_code(6));
+      let result = measure_region(&item, Point::default()).unwrap();
+      assert!(result.approximate);
+      assert!((result.area - PI * 0.5).abs() < 1e-9, "S = {}", result.area);
+      assert!((result.perimeter - 4.844224110274).abs() < 1e-8);
+    }
+  }
+}
+
+#[test]
+fn ellipse_manual_units_measure_inclined_circle_only_as_a_projection() {
+  use crate::region::{RegionElevation, RegionHit, pick_region};
+  let mut item = imported(
+    vec![EntityType::Circle(Circle {
+      radius: 1.0,
+      ..Default::default()
+    })],
+    Some(tilted()),
+    Units::Unitless,
+  );
+  item.set_units_keeping_center(LengthUnit::from_dxf_code(6));
+  assert!(measure_region(&item, Point::default()).is_err());
+  let Some(RegionHit::Ready(result)) =
+    pick_region(&item, Point::default(), false, RegionElevation::Projection).unwrap()
+  else {
+    panic!("Ожидалась площадь проекции")
+  };
+  assert!(result.approximate);
+  assert!((result.area - PI * 0.8).abs() < 1e-9, "S = {}", result.area);
+  assert!((result.perimeter - 5.672333577795).abs() < 1e-8);
+}
+
+#[test]
+fn ellipse_manual_units_keep_true_arc_endpoints_and_use_physical_join_tolerance() {
+  let mut item = imported(
+    vec![ellipse(1.0, 0.8, TAU - 0.00008)],
+    None,
+    Units::Unitless,
+  );
+  let endpoints = item.appearance.source_curves[&0].nodes.clone();
+  for code in [4, 6, 4, 6] {
+    item.set_units_keeping_center(LengthUnit::from_dxf_code(code));
+    assert_eq!(item.appearance.source_curves[&0].nodes, endpoints);
+    assert!(item.appearance.source_curves[&0].seam().is_none());
+    if code == 6 {
+      assert_open_ellipse(&item, 0, 0.064, Point::default());
+      assert_eq!(analyze(&item).count(IssueKind::OpenContour), 2);
+    } else {
+      assert!(measure_region(&item, Point::default()).unwrap().approximate);
+      assert_eq!(analyze(&item).count(IssueKind::OpenContour), 0);
+    }
+  }
+}
+
+#[test]
 fn ellipse_full_turn_preserves_area_and_small_ellipses_use_fewer_points() {
   let large = imported(vec![ellipse(1000.0, 0.5, TAU)], None, Units::Millimeters);
   assert_full_ellipse(&large);
