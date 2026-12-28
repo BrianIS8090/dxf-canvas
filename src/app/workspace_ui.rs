@@ -10,598 +10,6 @@ enum InspectorTab {
   Check,
 }
 
-#[cfg(test)]
-#[path = "inspector_tests.rs"]
-mod inspector_tests;
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  pub(super) fn frame(
-    app: &mut DxfCanvasApp,
-    context: &egui::Context,
-    width: f32,
-    events: Vec<egui::Event>,
-  ) -> egui::FullOutput {
-    render(app, context, Vec2::new(width, 820.0), events, false)
-  }
-
-  pub(super) fn render(
-    app: &mut DxfCanvasApp,
-    context: &egui::Context,
-    size: Vec2,
-    events: Vec<egui::Event>,
-    with_canvas: bool,
-  ) -> egui::FullOutput {
-    let mut output = context.run_ui(
-      egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-        events,
-        ..Default::default()
-      },
-      |ui| {
-        app.handle_shortcuts_and_drop(context);
-        app.show_toolbar(ui);
-        app.show_inspector(ui);
-        app.show_status(ui);
-        if with_canvas {
-          egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| app.draw_canvas(ui));
-        }
-        app.show_workspace_dialogs(context);
-      },
-    );
-    output.textures_delta.clear();
-    output
-  }
-
-  pub(super) fn click_label(
-    app: &mut DxfCanvasApp,
-    context: &egui::Context,
-    width: f32,
-    label: &str,
-  ) {
-    click_in(app, context, Vec2::new(width, 820.0), label, false);
-  }
-
-  pub(super) fn click_in(
-    app: &mut DxfCanvasApp,
-    context: &egui::Context,
-    size: Vec2,
-    label: &str,
-    with_canvas: bool,
-  ) {
-    let _ = render(app, context, size, vec![], with_canvas);
-    let output = render(app, context, size, vec![], with_canvas);
-    let point = context
-      .data_mut(|data| data.get_temp::<Rect>(egui::Id::new(("control", label))))
-      .map(|rect| rect.center())
-      .or_else(|| {
-        output.shapes.iter().find_map(|shape| match &shape.shape {
-          egui::Shape::Text(text) if text.galley.text() == label => {
-            Some(text.pos + text.galley.size() * 0.5)
-          }
-          _ => None,
-        })
-      })
-      .unwrap_or_else(|| panic!("Кнопка не найдена: {label}"));
-    assert!(
-      Rect::from_min_size(Pos2::ZERO, size).contains(point),
-      "Кнопка «{label}» за пределами окна {size:?} — {point:?}"
-    );
-    for pressed in [true, false] {
-      let _ = render(
-        app,
-        context,
-        size,
-        vec![
-          egui::Event::PointerMoved(point),
-          egui::Event::PointerButton {
-            pos: point,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-          },
-        ],
-        with_canvas,
-      );
-    }
-  }
-
-  #[test]
-  fn theme_button_preserves_workspace_and_works_in_a_narrow_window() {
-    for width in [760.0, 1280.0] {
-      let mut app = super::super::tests::focus_test_app();
-      app.measurements.set_tool(Tool::Region);
-      app.items[1].rotation = crate::geometry::Rotation::new(0.7);
-      let label_font_size = app.label_font_size;
-      let placement = format!(
-        "{:?}",
-        (
-          app.items[1].offset,
-          app.items[1].rotation,
-          app.items[1].scale,
-          app.view_center,
-          app.zoom
-        )
-      );
-      let context = egui::Context::default();
-      configure_fonts_and_style(&context);
-      for (label, dark) in [("Тёмная тема", true), ("Светлая тема", false)] {
-        click_label(&mut app, &context, width, label);
-        assert_eq!(Palette::get(&context).dark, dark);
-        assert!(app.workspace.theme_dirty);
-        assert_eq!(app.measurements.tool, Tool::Region);
-        assert_eq!(app.measurements.completed.len(), 1);
-        assert_eq!(app.label_font_size, label_font_size);
-        assert_eq!(
-          format!(
-            "{:?}",
-            (
-              app.items[1].offset,
-              app.items[1].rotation,
-              app.items[1].scale,
-              app.view_center,
-              app.zoom
-            )
-          ),
-          placement
-        );
-        let output = frame(&mut app, &context, width, vec![]);
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == Palette::new(dark).panel)));
-      }
-    }
-  }
-
-  #[test]
-  fn compact_toolbar_targets_fit_at_windows_display_scales() {
-    for width in [760.0, 1024.0, 1280.0] {
-      for scale in [1.0, 1.5, 2.0] {
-        let mut app = super::super::tests::focus_test_app();
-        let context = egui::Context::default();
-        configure_fonts_and_style(&context);
-        context.set_pixels_per_point(scale);
-        let _ = frame(&mut app, &context, width, vec![]);
-        let _ = frame(&mut app, &context, width, vec![]);
-        let mut buttons = Vec::new();
-        for label in [
-          "Добавить файлы",
-          "Вписать всё",
-          "Разложить",
-          "Справка · F1",
-          "Тёмная тема",
-          "Выбор",
-          "Совместить",
-          "Линейный",
-          "Диаметр",
-          "Радиус",
-          "Угол",
-          "Площадь",
-          "Отменить",
-          "Проверить",
-          "Боковая панель",
-        ] {
-          let rect = context
-            .data_mut(|data| data.get_temp::<Rect>(egui::Id::new(("control", label))))
-            .unwrap();
-          assert!(
-            rect.left() >= 0.0 && rect.right() <= width,
-            "Кнопка {label} вне окна: {rect:?}, ширина {width}"
-          );
-          assert!(
-            rect.width() >= 32.0 && rect.height() >= 32.0,
-            "Маленькая цель: {label}"
-          );
-          assert!(rect.bottom() <= 100.0, "Панель слишком высокая: {rect:?}");
-          for (other, previous) in &buttons {
-            assert!(
-              !rect.intersects(*previous),
-              "Кнопки {label} и {other} пересекаются"
-            );
-          }
-          buttons.push((label, rect));
-        }
-      }
-    }
-  }
-
-  #[test]
-  fn icon_tools_sidebar_and_undo_remain_operable_in_a_narrow_window() {
-    let mut app = super::super::tests::focus_test_app();
-    // Создаём новый размер через обычную команду, чтобы кнопка отменяла действие пользователя.
-    app.measurements.completed.clear();
-    let view = ViewTransform::new(4.0, Pos2::ZERO);
-    for point in [
-      Point::new(20.0, 30.0),
-      Point::new(30.0, 30.0),
-      Point::new(25.0, 40.0),
-    ] {
-      app.measurement_click(view, view.world_to_screen(app.items[1].world_point(point)));
-    }
-    assert!(app.can_undo());
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    for (label, tool) in [
-      ("Совместить", Tool::Align),
-      ("Линейный", Tool::Linear),
-      ("Диаметр", Tool::Diameter),
-      ("Радиус", Tool::Radius),
-      ("Угол", Tool::Angle),
-      ("Площадь", Tool::Region),
-      ("Выбор", Tool::Select),
-    ] {
-      click_label(&mut app, &context, 760.0, label);
-      assert_eq!(app.measurements.tool, tool);
-      assert_eq!(app.measurements.completed.len(), 1);
-    }
-    click_label(&mut app, &context, 760.0, "Боковая панель");
-    assert!(!app.workspace.inspector_visible);
-    click_label(&mut app, &context, 760.0, "Боковая панель");
-    assert!(app.workspace.inspector_visible);
-    click_label(&mut app, &context, 760.0, "Отменить");
-    assert!(app.measurements.completed.is_empty());
-    assert_eq!(app.items.len(), 2);
-  }
-
-  #[test]
-  fn workspace_file_visibility_buttons_keep_selection_and_return_even_with_search() {
-    let mut app = super::super::tests::focus_test_app();
-    app.diagnostics.clear();
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    app.recalculate_world_bounds();
-    let world = app.world_bounds;
-    click_label(&mut app, &context, 760.0, "Скрыть");
-    assert_eq!(app.world_bounds, Some(app.items[1].placed_bounds()));
-    assert_ne!(app.selected_item, Some(0));
-    click_label(&mut app, &context, 760.0, "Показать");
-    assert_eq!(app.world_bounds, world);
-    assert_eq!(app.selected_item, Some(0));
-    click_label(&mut app, &context, 760.0, "Изолировать");
-    assert_eq!(app.world_bounds, Some(app.items[0].placed_bounds()));
-    app.workspace.file_filter = "спрятаны все карточки".into();
-    click_label(&mut app, &context, 760.0, "Выйти из изоляции");
-    assert_eq!(app.world_bounds, world);
-    assert_eq!(app.measurements.completed.len(), 1);
-  }
-
-  #[test]
-  fn workspace_slider_drag_is_one_undo_step() {
-    check_slider_drag(super::super::tests::focus_test_app());
-  }
-
-  #[test]
-  fn workspace_slider_preserves_pivot_with_distant_hidden_geometry() {
-    check_slider_drag(super::super::visibility_tests::distant_hidden_app());
-  }
-
-  fn check_slider_drag(mut app: DxfCanvasApp) {
-    app.diagnostics.clear();
-    let pivot = app.items[0].canvas_bounds().center();
-    let original = app.items[0].world_point(pivot);
-    let offset = app.items[0].offset;
-    let dimensions = app.measurements.completed.len();
-    app.measurements.set_tool(Tool::Select);
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    let _ = frame(&mut app, &context, 1280.0, vec![]);
-    let _ = frame(&mut app, &context, 1280.0, vec![]);
-    let rect = context
-      .data_mut(|data| data.get_temp::<Rect>(egui::Id::new("scale_slider")))
-      .unwrap();
-    let mut pos = rect.center();
-    let button = |pos, pressed| egui::Event::PointerButton {
-      pos,
-      pressed,
-      button: PointerButton::Primary,
-      modifiers: Modifiers::NONE,
-    };
-    let _ = frame(
-      &mut app,
-      &context,
-      1280.0,
-      vec![egui::Event::PointerMoved(pos), button(pos, true)],
-    );
-    for _ in 0..4 {
-      pos.x += 6.0;
-      let _ = frame(
-        &mut app,
-        &context,
-        1280.0,
-        vec![egui::Event::PointerMoved(pos)],
-      );
-    }
-    let _ = frame(&mut app, &context, 1280.0, vec![button(pos, false)]);
-    assert!(app.items[0].scale > 1.0);
-    assert!(distance(app.items[0].world_point(pivot), original) < 1e-8);
-    click_label(&mut app, &context, 1280.0, "Отменить");
-    assert_eq!(app.items[0].scale, 1.0);
-    assert_eq!(app.items[0].offset, offset);
-    assert_eq!(app.measurements.completed.len(), dimensions);
-  }
-
-  #[test]
-  fn workspace_buttons_preserve_visible_center_even_after_rotation() {
-    let mut app = super::super::visibility_tests::distant_hidden_app();
-    app.items[0].rotation = crate::geometry::Rotation::new(0.47);
-    let rotation = app.items[0].rotation.radians();
-    let center = app.items[0].canvas_bounds().center();
-    let original = app.items[0].world_point(center);
-    let offset = app.items[0].offset;
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    for label in ["Увеличить деталь", "100%", "Уменьшить деталь"] {
-      click_label(&mut app, &context, 1280.0, label);
-      assert!(distance(app.items[0].world_point(center), original) < 1e-8);
-      assert!(distance(app.items[0].local_point(original), center) < 1e-8);
-      assert_eq!(app.items[0].rotation.radians(), rotation);
-      assert_eq!(app.items[0].bounds.max.y, 1_000_000.0);
-    }
-    assert!(app.items[0].scale < 1.0);
-    for _ in 0..3 {
-      click_label(&mut app, &context, 1280.0, "Отменить");
-    }
-    assert_eq!(app.items[0].scale, 1.0);
-    assert_eq!(app.items[0].offset, offset);
-  }
-
-  #[test]
-  fn workspace_scale_buttons_undo_each_click_and_skip_unchanged_values() {
-    let mut app = super::super::tests::focus_test_app();
-    app.diagnostics.clear();
-    app.measurements.set_tool(Tool::Select);
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    for label in ["Увеличить деталь", "Увеличить деталь", "100%", "100%"]
-    {
-      click_label(&mut app, &context, 1280.0, label);
-    }
-    assert_eq!(app.items[0].scale, 1.0);
-    for scale in [1.21, 1.1, 1.0] {
-      click_label(&mut app, &context, 1280.0, "Отменить");
-      assert!((app.items[0].scale - scale).abs() < 1e-8);
-      assert_eq!(app.measurements.completed.len(), 1);
-    }
-  }
-
-  #[test]
-  fn inspector_tabs_preserve_active_measurement_and_completed_dimensions() {
-    for width in [760.0, 1280.0] {
-      let mut app = super::super::tests::focus_test_app();
-      app.measurements.set_tool(Tool::Region);
-      let context = egui::Context::default();
-      configure_fonts_and_style(&context);
-      for label in ["Слои", "Проверка", "Файлы"] {
-        click_label(&mut app, &context, width, label);
-        assert_eq!(app.measurements.tool, Tool::Region);
-        assert_eq!(app.measurements.completed.len(), 1);
-      }
-    }
-  }
-
-  #[test]
-  fn search_and_focus_change_only_the_view_not_source_or_measurements() {
-    let mut app = super::super::tests::focus_test_app();
-    app.workspace.file_filter = "нет такого файла".into();
-    let before = (app.items[1].offset, app.items[1].scale);
-    let context = egui::Context::default();
-    let _ = frame(&mut app, &context, 1280.0, vec![]);
-    assert_eq!(app.items.len(), 2);
-    app.focus_item(1);
-    app.focus_workspace_selection(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0)));
-    assert!(app.zoom.is_finite() && app.zoom > 0.0);
-    assert_eq!(app.view_center, app.items[1].placed_bounds().center());
-    assert_eq!((app.items[1].offset, app.items[1].scale), before);
-    assert_eq!(app.measurements.completed.len(), 1);
-  }
-
-  #[test]
-  fn cancelled_clear_keeps_all_files_and_measurements() {
-    let mut app = super::super::tests::focus_test_app();
-    app.workspace.clear_target = Some(ClearTarget::Canvas);
-    let context = egui::Context::default();
-    click_label(&mut app, &context, 1280.0, "Оставить");
-    assert!(app.workspace.clear_target.is_none());
-    assert_eq!(app.items.len(), 2);
-    assert_eq!(app.measurements.completed.len(), 1);
-  }
-
-  #[test]
-  fn file_names_wrap_left_aligned_with_the_metadata() {
-    let mut app = super::super::tests::focus_test_app();
-    app.items[0].name = "2 мм (ст3)_13 шт_26-122_Уголок крепежный с длинным названием".into();
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    let _ = frame(&mut app, &context, 760.0, vec![]);
-    let output = frame(&mut app, &context, 760.0, vec![]);
-    let title = output
-      .shapes
-      .iter()
-      .find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.text() == app.items[0].name => Some(text),
-        _ => None,
-      })
-      .expect("Название файла должно отображаться");
-    assert!(title.galley.rows.len() > 1);
-    assert!(
-      !title.galley.job.justify,
-      "Название нельзя растягивать по ширине строки"
-    );
-    for row in &title.galley.rows {
-      assert!(
-        row.pos.x.abs() < 0.1,
-        "Строка названия смещена от левого края"
-      );
-    }
-    let metadata = output
-      .shapes
-      .iter()
-      .find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.text().starts_with("100.0 × 50.0") => Some(text),
-        _ => None,
-      })
-      .unwrap();
-    assert!((title.pos.x - metadata.pos.x).abs() < 0.1);
-  }
-
-  #[test]
-  fn arrange_button_is_available_without_a_menu_and_preserves_scales_and_rotations() {
-    for width in [760.0, 1280.0] {
-      let mut app = super::super::tests::focus_test_app();
-      app.items[1].rotation = crate::geometry::Rotation::new(0.6);
-      let rotation = app.items[1].rotation.radians();
-      let scale = app.items[1].scale;
-      let before = app.items[1].offset;
-      let context = egui::Context::default();
-      configure_fonts_and_style(&context);
-      click_label(&mut app, &context, width, "Разложить");
-      assert!(app.needs_layout && app.needs_fit);
-      app.perform_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0)));
-      assert_ne!(app.items[1].offset, before);
-      assert_eq!(app.items[1].rotation.radians(), rotation);
-      assert_eq!(app.items[1].scale, scale);
-      assert_eq!(app.measurements.completed.len(), 1);
-    }
-  }
-
-  #[test]
-  fn long_file_names_do_not_expand_the_layers_panel() {
-    let mut app = super::super::tests::focus_test_app();
-    app.items[0].name = "3 мм (амг2м)_13 шт_26-122_Основание под установку источника света_ОченьДлинноеНазваниеБезПробелов".repeat(3);
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    for width in [240.0, 280.0, 360.0, 440.0] {
-      let mut used_width = 0.0;
-      let mut output = context.run_ui(
-        egui::RawInput {
-          screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 800.0))),
-          ..Default::default()
-        },
-        |ui| {
-          ui.set_width(width);
-          app.layers_panel(ui);
-          used_width = ui.min_rect().width();
-        },
-      );
-      output.textures_delta.clear();
-      assert!(
-        used_width <= width + 1.0,
-        "Панель шириной {width} раздвинулась до {used_width}"
-      );
-    }
-  }
-
-  #[test]
-  fn file_cards_with_long_names_keep_panel_width_and_natural_letter_spacing() {
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    for width in [240.0, 280.0, 360.0, 440.0] {
-      for name in [
-        "2 мм (ст3)_7 шт_26-122_Усиливающая шайба.",
-        "3 мм (амг2м)_13 шт_26-122_Основание под установку источника света.",
-        "ОченьДлинноеНазваниеДеталиБезПробелов_ОченьДлинноеНазваниеДеталиБезПробелов",
-      ] {
-        let mut app = super::super::tests::focus_test_app();
-        app.items[0].name = name.into();
-        let mut used_width = 0.0;
-        let mut output = context.run_ui(
-          egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 1000.0))),
-            ..Default::default()
-          },
-          |ui| {
-            ui.set_width(width);
-            app.files_panel(ui);
-            used_width = ui.min_rect().width();
-          },
-        );
-        output.textures_delta.clear();
-        assert!(
-          used_width <= width + 1.0,
-          "Карточка раздвинула панель: {used_width} > {width}"
-        );
-        let text = output
-          .shapes
-          .iter()
-          .find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == name => Some(text),
-            _ => None,
-          })
-          .unwrap();
-        assert!(!text.galley.job.justify);
-        assert!(
-          !text.galley.elided,
-          "В карточке должно оставаться полное имя"
-        );
-        for row in &text.galley.rows {
-          assert!(row.pos.x.abs() < 0.1);
-        }
-      }
-    }
-  }
-
-  #[test]
-  fn long_file_picker_menu_is_bounded_and_can_select_another_file() {
-    let context = egui::Context::default();
-    configure_fonts_and_style(&context);
-    let mut app = super::super::tests::focus_test_app();
-    app.items[0].name = "Имя первого файла с длинным названием_".repeat(5);
-    app.items[1].name = "Имя второго файла с длинным названием_".repeat(5);
-    let mut render = |events| {
-      let mut rect = Rect::NOTHING;
-      let mut output = context.run_ui(
-        egui::RawInput {
-          screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 800.0))),
-          events,
-          ..Default::default()
-        },
-        |ui| {
-          ui.set_width(260.0);
-          app.selected_file_picker(ui);
-          rect = ui.min_rect();
-        },
-      );
-      output.textures_delta.clear();
-      (rect, output)
-    };
-    let (rect, _) = render(vec![]);
-    let point = rect.center_top() + Vec2::new(0.0, 10.0);
-    let pointer_event = |pos, pressed| egui::Event::PointerButton {
-      pos,
-      button: PointerButton::Primary,
-      pressed,
-      modifiers: Modifiers::NONE,
-    };
-    render(vec![
-      egui::Event::PointerMoved(point),
-      pointer_event(point, true),
-    ]);
-    render(vec![pointer_event(point, false)]);
-    let (_, output) = render(vec![]);
-    let text = output
-      .shapes
-      .iter()
-      .find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.text().starts_with("Имя второго файла") => {
-          Some(text)
-        }
-        _ => None,
-      })
-      .expect("Список выбора должен открываться");
-    assert!(text.galley.elided);
-    assert!(text.galley.size().x < 260.0);
-    let point = text.pos + text.galley.size() * 0.5;
-    render(vec![
-      egui::Event::PointerMoved(point),
-      pointer_event(point, true),
-    ]);
-    render(vec![pointer_event(point, false)]);
-    assert_eq!(app.selected_item, Some(1));
-  }
-}
-
 #[derive(Clone, Copy)]
 enum ClearTarget {
   Canvas,
@@ -1749,5 +1157,597 @@ impl DxfCanvasApp {
         });
       });
     }
+  }
+}
+
+#[cfg(test)]
+#[path = "inspector_tests.rs"]
+mod inspector_tests;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  pub(super) fn frame(
+    app: &mut DxfCanvasApp,
+    context: &egui::Context,
+    width: f32,
+    events: Vec<egui::Event>,
+  ) -> egui::FullOutput {
+    render(app, context, Vec2::new(width, 820.0), events, false)
+  }
+
+  pub(super) fn render(
+    app: &mut DxfCanvasApp,
+    context: &egui::Context,
+    size: Vec2,
+    events: Vec<egui::Event>,
+    with_canvas: bool,
+  ) -> egui::FullOutput {
+    let mut output = context.run_ui(
+      egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        events,
+        ..Default::default()
+      },
+      |ui| {
+        app.handle_shortcuts_and_drop(context);
+        app.show_toolbar(ui);
+        app.show_inspector(ui);
+        app.show_status(ui);
+        if with_canvas {
+          egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| app.draw_canvas(ui));
+        }
+        app.show_workspace_dialogs(context);
+      },
+    );
+    output.textures_delta.clear();
+    output
+  }
+
+  pub(super) fn click_label(
+    app: &mut DxfCanvasApp,
+    context: &egui::Context,
+    width: f32,
+    label: &str,
+  ) {
+    click_in(app, context, Vec2::new(width, 820.0), label, false);
+  }
+
+  pub(super) fn click_in(
+    app: &mut DxfCanvasApp,
+    context: &egui::Context,
+    size: Vec2,
+    label: &str,
+    with_canvas: bool,
+  ) {
+    let _ = render(app, context, size, vec![], with_canvas);
+    let output = render(app, context, size, vec![], with_canvas);
+    let point = context
+      .data_mut(|data| data.get_temp::<Rect>(egui::Id::new(("control", label))))
+      .map(|rect| rect.center())
+      .or_else(|| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+          egui::Shape::Text(text) if text.galley.text() == label => {
+            Some(text.pos + text.galley.size() * 0.5)
+          }
+          _ => None,
+        })
+      })
+      .unwrap_or_else(|| panic!("Кнопка не найдена: {label}"));
+    assert!(
+      Rect::from_min_size(Pos2::ZERO, size).contains(point),
+      "Кнопка «{label}» за пределами окна {size:?} — {point:?}"
+    );
+    for pressed in [true, false] {
+      let _ = render(
+        app,
+        context,
+        size,
+        vec![
+          egui::Event::PointerMoved(point),
+          egui::Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+          },
+        ],
+        with_canvas,
+      );
+    }
+  }
+
+  #[test]
+  fn theme_button_preserves_workspace_and_works_in_a_narrow_window() {
+    for width in [760.0, 1280.0] {
+      let mut app = super::super::tests::focus_test_app();
+      app.measurements.set_tool(Tool::Region);
+      app.items[1].rotation = crate::geometry::Rotation::new(0.7);
+      let label_font_size = app.label_font_size;
+      let placement = format!(
+        "{:?}",
+        (
+          app.items[1].offset,
+          app.items[1].rotation,
+          app.items[1].scale,
+          app.view_center,
+          app.zoom
+        )
+      );
+      let context = egui::Context::default();
+      configure_fonts_and_style(&context);
+      for (label, dark) in [("Тёмная тема", true), ("Светлая тема", false)] {
+        click_label(&mut app, &context, width, label);
+        assert_eq!(Palette::get(&context).dark, dark);
+        assert!(app.workspace.theme_dirty);
+        assert_eq!(app.measurements.tool, Tool::Region);
+        assert_eq!(app.measurements.completed.len(), 1);
+        assert_eq!(app.label_font_size, label_font_size);
+        assert_eq!(
+          format!(
+            "{:?}",
+            (
+              app.items[1].offset,
+              app.items[1].rotation,
+              app.items[1].scale,
+              app.view_center,
+              app.zoom
+            )
+          ),
+          placement
+        );
+        let output = frame(&mut app, &context, width, vec![]);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == Palette::new(dark).panel)));
+      }
+    }
+  }
+
+  #[test]
+  fn compact_toolbar_targets_fit_at_windows_display_scales() {
+    for width in [760.0, 1024.0, 1280.0] {
+      for scale in [1.0, 1.5, 2.0] {
+        let mut app = super::super::tests::focus_test_app();
+        let context = egui::Context::default();
+        configure_fonts_and_style(&context);
+        context.set_pixels_per_point(scale);
+        let _ = frame(&mut app, &context, width, vec![]);
+        let _ = frame(&mut app, &context, width, vec![]);
+        let mut buttons = Vec::new();
+        for label in [
+          "Добавить файлы",
+          "Вписать всё",
+          "Разложить",
+          "Справка · F1",
+          "Тёмная тема",
+          "Выбор",
+          "Совместить",
+          "Линейный",
+          "Диаметр",
+          "Радиус",
+          "Угол",
+          "Площадь",
+          "Отменить",
+          "Проверить",
+          "Боковая панель",
+        ] {
+          let rect = context
+            .data_mut(|data| data.get_temp::<Rect>(egui::Id::new(("control", label))))
+            .unwrap();
+          assert!(
+            rect.left() >= 0.0 && rect.right() <= width,
+            "Кнопка {label} вне окна: {rect:?}, ширина {width}"
+          );
+          assert!(
+            rect.width() >= 32.0 && rect.height() >= 32.0,
+            "Маленькая цель: {label}"
+          );
+          assert!(rect.bottom() <= 100.0, "Панель слишком высокая: {rect:?}");
+          for (other, previous) in &buttons {
+            assert!(
+              !rect.intersects(*previous),
+              "Кнопки {label} и {other} пересекаются"
+            );
+          }
+          buttons.push((label, rect));
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn icon_tools_sidebar_and_undo_remain_operable_in_a_narrow_window() {
+    let mut app = super::super::tests::focus_test_app();
+    // Создаём новый размер через обычную команду, чтобы кнопка отменяла действие пользователя.
+    app.measurements.completed.clear();
+    let view = ViewTransform::new(4.0, Pos2::ZERO);
+    for point in [
+      Point::new(20.0, 30.0),
+      Point::new(30.0, 30.0),
+      Point::new(25.0, 40.0),
+    ] {
+      app.measurement_click(view, view.world_to_screen(app.items[1].world_point(point)));
+    }
+    assert!(app.can_undo());
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    for (label, tool) in [
+      ("Совместить", Tool::Align),
+      ("Линейный", Tool::Linear),
+      ("Диаметр", Tool::Diameter),
+      ("Радиус", Tool::Radius),
+      ("Угол", Tool::Angle),
+      ("Площадь", Tool::Region),
+      ("Выбор", Tool::Select),
+    ] {
+      click_label(&mut app, &context, 760.0, label);
+      assert_eq!(app.measurements.tool, tool);
+      assert_eq!(app.measurements.completed.len(), 1);
+    }
+    click_label(&mut app, &context, 760.0, "Боковая панель");
+    assert!(!app.workspace.inspector_visible);
+    click_label(&mut app, &context, 760.0, "Боковая панель");
+    assert!(app.workspace.inspector_visible);
+    click_label(&mut app, &context, 760.0, "Отменить");
+    assert!(app.measurements.completed.is_empty());
+    assert_eq!(app.items.len(), 2);
+  }
+
+  #[test]
+  fn workspace_file_visibility_buttons_keep_selection_and_return_even_with_search() {
+    let mut app = super::super::tests::focus_test_app();
+    app.diagnostics.clear();
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    app.recalculate_world_bounds();
+    let world = app.world_bounds;
+    click_label(&mut app, &context, 760.0, "Скрыть");
+    assert_eq!(app.world_bounds, Some(app.items[1].placed_bounds()));
+    assert_ne!(app.selected_item, Some(0));
+    click_label(&mut app, &context, 760.0, "Показать");
+    assert_eq!(app.world_bounds, world);
+    assert_eq!(app.selected_item, Some(0));
+    click_label(&mut app, &context, 760.0, "Изолировать");
+    assert_eq!(app.world_bounds, Some(app.items[0].placed_bounds()));
+    app.workspace.file_filter = "спрятаны все карточки".into();
+    click_label(&mut app, &context, 760.0, "Выйти из изоляции");
+    assert_eq!(app.world_bounds, world);
+    assert_eq!(app.measurements.completed.len(), 1);
+  }
+
+  #[test]
+  fn workspace_slider_drag_is_one_undo_step() {
+    check_slider_drag(super::super::tests::focus_test_app());
+  }
+
+  #[test]
+  fn workspace_slider_preserves_pivot_with_distant_hidden_geometry() {
+    check_slider_drag(super::super::visibility_tests::distant_hidden_app());
+  }
+
+  fn check_slider_drag(mut app: DxfCanvasApp) {
+    app.diagnostics.clear();
+    let pivot = app.items[0].canvas_bounds().center();
+    let original = app.items[0].world_point(pivot);
+    let offset = app.items[0].offset;
+    let dimensions = app.measurements.completed.len();
+    app.measurements.set_tool(Tool::Select);
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    let _ = frame(&mut app, &context, 1280.0, vec![]);
+    let _ = frame(&mut app, &context, 1280.0, vec![]);
+    let rect = context
+      .data_mut(|data| data.get_temp::<Rect>(egui::Id::new("scale_slider")))
+      .unwrap();
+    let mut pos = rect.center();
+    let button = |pos, pressed| egui::Event::PointerButton {
+      pos,
+      pressed,
+      button: PointerButton::Primary,
+      modifiers: Modifiers::NONE,
+    };
+    let _ = frame(
+      &mut app,
+      &context,
+      1280.0,
+      vec![egui::Event::PointerMoved(pos), button(pos, true)],
+    );
+    for _ in 0..4 {
+      pos.x += 6.0;
+      let _ = frame(
+        &mut app,
+        &context,
+        1280.0,
+        vec![egui::Event::PointerMoved(pos)],
+      );
+    }
+    let _ = frame(&mut app, &context, 1280.0, vec![button(pos, false)]);
+    assert!(app.items[0].scale > 1.0);
+    assert!(distance(app.items[0].world_point(pivot), original) < 1e-8);
+    click_label(&mut app, &context, 1280.0, "Отменить");
+    assert_eq!(app.items[0].scale, 1.0);
+    assert_eq!(app.items[0].offset, offset);
+    assert_eq!(app.measurements.completed.len(), dimensions);
+  }
+
+  #[test]
+  fn workspace_buttons_preserve_visible_center_even_after_rotation() {
+    let mut app = super::super::visibility_tests::distant_hidden_app();
+    app.items[0].rotation = crate::geometry::Rotation::new(0.47);
+    let rotation = app.items[0].rotation.radians();
+    let center = app.items[0].canvas_bounds().center();
+    let original = app.items[0].world_point(center);
+    let offset = app.items[0].offset;
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    for label in ["Увеличить деталь", "100%", "Уменьшить деталь"] {
+      click_label(&mut app, &context, 1280.0, label);
+      assert!(distance(app.items[0].world_point(center), original) < 1e-8);
+      assert!(distance(app.items[0].local_point(original), center) < 1e-8);
+      assert_eq!(app.items[0].rotation.radians(), rotation);
+      assert_eq!(app.items[0].bounds.max.y, 1_000_000.0);
+    }
+    assert!(app.items[0].scale < 1.0);
+    for _ in 0..3 {
+      click_label(&mut app, &context, 1280.0, "Отменить");
+    }
+    assert_eq!(app.items[0].scale, 1.0);
+    assert_eq!(app.items[0].offset, offset);
+  }
+
+  #[test]
+  fn workspace_scale_buttons_undo_each_click_and_skip_unchanged_values() {
+    let mut app = super::super::tests::focus_test_app();
+    app.diagnostics.clear();
+    app.measurements.set_tool(Tool::Select);
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    for label in ["Увеличить деталь", "Увеличить деталь", "100%", "100%"]
+    {
+      click_label(&mut app, &context, 1280.0, label);
+    }
+    assert_eq!(app.items[0].scale, 1.0);
+    for scale in [1.21, 1.1, 1.0] {
+      click_label(&mut app, &context, 1280.0, "Отменить");
+      assert!((app.items[0].scale - scale).abs() < 1e-8);
+      assert_eq!(app.measurements.completed.len(), 1);
+    }
+  }
+
+  #[test]
+  fn inspector_tabs_preserve_active_measurement_and_completed_dimensions() {
+    for width in [760.0, 1280.0] {
+      let mut app = super::super::tests::focus_test_app();
+      app.measurements.set_tool(Tool::Region);
+      let context = egui::Context::default();
+      configure_fonts_and_style(&context);
+      for label in ["Слои", "Проверка", "Файлы"] {
+        click_label(&mut app, &context, width, label);
+        assert_eq!(app.measurements.tool, Tool::Region);
+        assert_eq!(app.measurements.completed.len(), 1);
+      }
+    }
+  }
+
+  #[test]
+  fn search_and_focus_change_only_the_view_not_source_or_measurements() {
+    let mut app = super::super::tests::focus_test_app();
+    app.workspace.file_filter = "нет такого файла".into();
+    let before = (app.items[1].offset, app.items[1].scale);
+    let context = egui::Context::default();
+    let _ = frame(&mut app, &context, 1280.0, vec![]);
+    assert_eq!(app.items.len(), 2);
+    app.focus_item(1);
+    app.focus_workspace_selection(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0)));
+    assert!(app.zoom.is_finite() && app.zoom > 0.0);
+    assert_eq!(app.view_center, app.items[1].placed_bounds().center());
+    assert_eq!((app.items[1].offset, app.items[1].scale), before);
+    assert_eq!(app.measurements.completed.len(), 1);
+  }
+
+  #[test]
+  fn cancelled_clear_keeps_all_files_and_measurements() {
+    let mut app = super::super::tests::focus_test_app();
+    app.workspace.clear_target = Some(ClearTarget::Canvas);
+    let context = egui::Context::default();
+    click_label(&mut app, &context, 1280.0, "Оставить");
+    assert!(app.workspace.clear_target.is_none());
+    assert_eq!(app.items.len(), 2);
+    assert_eq!(app.measurements.completed.len(), 1);
+  }
+
+  #[test]
+  fn file_names_wrap_left_aligned_with_the_metadata() {
+    let mut app = super::super::tests::focus_test_app();
+    app.items[0].name = "2 мм (ст3)_13 шт_26-122_Уголок крепежный с длинным названием".into();
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    let _ = frame(&mut app, &context, 760.0, vec![]);
+    let output = frame(&mut app, &context, 760.0, vec![]);
+    let title = output
+      .shapes
+      .iter()
+      .find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == app.items[0].name => Some(text),
+        _ => None,
+      })
+      .expect("Название файла должно отображаться");
+    assert!(title.galley.rows.len() > 1);
+    assert!(
+      !title.galley.job.justify,
+      "Название нельзя растягивать по ширине строки"
+    );
+    for row in &title.galley.rows {
+      assert!(
+        row.pos.x.abs() < 0.1,
+        "Строка названия смещена от левого края"
+      );
+    }
+    let metadata = output
+      .shapes
+      .iter()
+      .find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text().starts_with("100.0 × 50.0") => Some(text),
+        _ => None,
+      })
+      .unwrap();
+    assert!((title.pos.x - metadata.pos.x).abs() < 0.1);
+  }
+
+  #[test]
+  fn arrange_button_is_available_without_a_menu_and_preserves_scales_and_rotations() {
+    for width in [760.0, 1280.0] {
+      let mut app = super::super::tests::focus_test_app();
+      app.items[1].rotation = crate::geometry::Rotation::new(0.6);
+      let rotation = app.items[1].rotation.radians();
+      let scale = app.items[1].scale;
+      let before = app.items[1].offset;
+      let context = egui::Context::default();
+      configure_fonts_and_style(&context);
+      click_label(&mut app, &context, width, "Разложить");
+      assert!(app.needs_layout && app.needs_fit);
+      app.perform_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0)));
+      assert_ne!(app.items[1].offset, before);
+      assert_eq!(app.items[1].rotation.radians(), rotation);
+      assert_eq!(app.items[1].scale, scale);
+      assert_eq!(app.measurements.completed.len(), 1);
+    }
+  }
+
+  #[test]
+  fn long_file_names_do_not_expand_the_layers_panel() {
+    let mut app = super::super::tests::focus_test_app();
+    app.items[0].name = "3 мм (амг2м)_13 шт_26-122_Основание под установку источника света_ОченьДлинноеНазваниеБезПробелов".repeat(3);
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    for width in [240.0, 280.0, 360.0, 440.0] {
+      let mut used_width = 0.0;
+      let mut output = context.run_ui(
+        egui::RawInput {
+          screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 800.0))),
+          ..Default::default()
+        },
+        |ui| {
+          ui.set_width(width);
+          app.layers_panel(ui);
+          used_width = ui.min_rect().width();
+        },
+      );
+      output.textures_delta.clear();
+      assert!(
+        used_width <= width + 1.0,
+        "Панель шириной {width} раздвинулась до {used_width}"
+      );
+    }
+  }
+
+  #[test]
+  fn file_cards_with_long_names_keep_panel_width_and_natural_letter_spacing() {
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    for width in [240.0, 280.0, 360.0, 440.0] {
+      for name in [
+        "2 мм (ст3)_7 шт_26-122_Усиливающая шайба.",
+        "3 мм (амг2м)_13 шт_26-122_Основание под установку источника света.",
+        "ОченьДлинноеНазваниеДеталиБезПробелов_ОченьДлинноеНазваниеДеталиБезПробелов",
+      ] {
+        let mut app = super::super::tests::focus_test_app();
+        app.items[0].name = name.into();
+        let mut used_width = 0.0;
+        let mut output = context.run_ui(
+          egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 1000.0))),
+            ..Default::default()
+          },
+          |ui| {
+            ui.set_width(width);
+            app.files_panel(ui);
+            used_width = ui.min_rect().width();
+          },
+        );
+        output.textures_delta.clear();
+        assert!(
+          used_width <= width + 1.0,
+          "Карточка раздвинула панель: {used_width} > {width}"
+        );
+        let text = output
+          .shapes
+          .iter()
+          .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name => Some(text),
+            _ => None,
+          })
+          .unwrap();
+        assert!(!text.galley.job.justify);
+        assert!(
+          !text.galley.elided,
+          "В карточке должно оставаться полное имя"
+        );
+        for row in &text.galley.rows {
+          assert!(row.pos.x.abs() < 0.1);
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn long_file_picker_menu_is_bounded_and_can_select_another_file() {
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    let mut app = super::super::tests::focus_test_app();
+    app.items[0].name = "Имя первого файла с длинным названием_".repeat(5);
+    app.items[1].name = "Имя второго файла с длинным названием_".repeat(5);
+    let mut render = |events| {
+      let mut rect = Rect::NOTHING;
+      let mut output = context.run_ui(
+        egui::RawInput {
+          screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 800.0))),
+          events,
+          ..Default::default()
+        },
+        |ui| {
+          ui.set_width(260.0);
+          app.selected_file_picker(ui);
+          rect = ui.min_rect();
+        },
+      );
+      output.textures_delta.clear();
+      (rect, output)
+    };
+    let (rect, _) = render(vec![]);
+    let point = rect.center_top() + Vec2::new(0.0, 10.0);
+    let pointer_event = |pos, pressed| egui::Event::PointerButton {
+      pos,
+      button: PointerButton::Primary,
+      pressed,
+      modifiers: Modifiers::NONE,
+    };
+    render(vec![
+      egui::Event::PointerMoved(point),
+      pointer_event(point, true),
+    ]);
+    render(vec![pointer_event(point, false)]);
+    let (_, output) = render(vec![]);
+    let text = output
+      .shapes
+      .iter()
+      .find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text().starts_with("Имя второго файла") => {
+          Some(text)
+        }
+        _ => None,
+      })
+      .expect("Список выбора должен открываться");
+    assert!(text.galley.elided);
+    assert!(text.galley.size().x < 260.0);
+    let point = text.pos + text.galley.size() * 0.5;
+    render(vec![
+      egui::Event::PointerMoved(point),
+      pointer_event(point, true),
+    ]);
+    render(vec![pointer_event(point, false)]);
+    assert_eq!(app.selected_item, Some(1));
   }
 }
