@@ -85,6 +85,135 @@ fn near(actual: f64, expected: f64) {
   );
 }
 
+fn crowded_square(extra_lines: usize) -> DrawingItem {
+  let mut item = shape("layers.dxf", |drawing| {
+    let corners = [(0., 0.), (100., 0.), (100., 100.), (0., 100.), (0., 0.)];
+    for pair in corners.windows(2) {
+      let [a, b] = [pair[0], pair[1]];
+      let mut edge = Entity::new(EntityType::Line(Line::new(
+        dxf::Point::new(a.0, a.1, 0.),
+        dxf::Point::new(b.0, b.1, 0.),
+      )));
+      edge.common.layer = "CUT".into();
+      drawing.add_entity(edge);
+    }
+    for _ in 0..extra_lines {
+      line(drawing, (0., 0.), (100., 100.), 0.);
+    }
+    let mut aux = Entity::new(EntityType::Circle(Circle::new(
+      dxf::Point::new(50., 50., 10.),
+      100.,
+    )));
+    aux.common.layer = "AUX".into();
+    drawing.add_entity(aux);
+  });
+  // Размножаем импортированную окружность в памяти, не записывая тяжёлый файл.
+  let appearance = &mut item.appearance;
+  let aux = item.primitives.len() - 1;
+  let count = aux + 25_000;
+  item.primitives.resize(count, item.primitives[aux].clone());
+  appearance
+    .styles
+    .resize(count, appearance.styles[aux].clone());
+  appearance
+    .primitive_bounds
+    .resize(count, appearance.primitive_bounds[aux]);
+  let mut z = appearance.elevations[aux].clone();
+  for i in aux + 1..count {
+    z.primitives = i..i + 1;
+    appearance.elevations.push(z.clone());
+  }
+  appearance.snap_index = Arc::new(crate::spatial::SpatialIndex::new(
+    count,
+    appearance.primitive_bounds.iter().copied().enumerate(),
+  ));
+  item
+}
+
+#[test]
+fn region_neighbor_budget_ignores_hidden_circles_in_both_modes() {
+  let item = crowded_square(0);
+  let aux = item.appearance.styles[4].layer;
+  let mut app = app_with(vec![item], Some(0));
+  app.change_layers(0, crate::cad_render::LayerChange::Visible(aux, false));
+  for contour_only in [false, true] {
+    app.measurements.set_region_mode(&app.items, contour_only);
+    click(&mut app, 40., 40.);
+    assert!(
+      app.measurements.has_draft(),
+      "{:?}",
+      app.measurements.notice
+    );
+    click(&mut app, 120., 120.);
+    near(result(&app).area, 10_000.);
+    near(result(&app).perimeter, 400.);
+    assert_eq!(result(&app).contour_only, contour_only);
+    assert_eq!(result(&app).elevation, RegionElevation::SinglePlane);
+  }
+}
+
+#[test]
+fn region_neighbor_budget_ignores_objects_on_another_level() {
+  let item = crowded_square(0);
+  for mode in [false, true] {
+    let selection = RegionElevation::Level(0.);
+    let Some(crate::region::RegionHit::Ready(region)) =
+      crate::region::pick_region(&item, Point::new(40., 40.), mode, selection).unwrap()
+    else {
+      panic!("Нет площади на выбранном уровне")
+    };
+    near(region.area, 10_000.);
+    near(region.perimeter, 400.);
+    assert_eq!(region.elevation, selection);
+  }
+  let mut app = app_with(vec![item], Some(0));
+  click(&mut app, 40., 40.);
+  no_preview(&app);
+  assert_eq!(
+    app.measurements.pending_elevation().unwrap().1.levels,
+    [0., 10.]
+  );
+  choose(&mut app, RegionElevation::Level(0.));
+  click(&mut app, 120., 120.);
+  near(result(&app).area, 10_000.);
+  near(result(&app).perimeter, 400.);
+}
+
+#[test]
+fn region_neighbor_budget_survives_a_switch_to_the_endpoint_index() {
+  let mut item = crowded_square(512);
+  let aux = item.appearance.styles.last().unwrap().layer;
+  item.appearance.layers[aux].visible = false;
+  item.update_layer_bounds();
+  assert_dense_endpoints_rejected(item);
+}
+
+#[test]
+fn region_neighbor_budget_still_limits_actual_dense_endpoints() {
+  let drawing = shape("dense.dxf", |d| {
+    for _ in 0..512 {
+      line(d, (0., 0.), (100., 100.), 0.);
+    }
+  });
+  assert_dense_endpoints_rejected(drawing);
+}
+
+fn assert_dense_endpoints_rejected(drawing: DrawingItem) {
+  let mut app = app_with(vec![drawing], Some(0));
+  for mode in [false, true] {
+    app.measurements.set_region_mode(&app.items, mode);
+    click(&mut app, 40., 40.);
+    no_preview(&app);
+    assert!(
+      app
+        .measurements
+        .notice
+        .as_deref()
+        .is_some_and(|s| s.contains("Слишком плотная"))
+    );
+  }
+}
+
 #[test]
 fn region_empty_bounds_do_not_occlude_a_square_in_either_order() {
   let plate = shape("square.dxf", |d| square(d, 10.0, 10.0, 80.0, 0.0));

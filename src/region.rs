@@ -373,6 +373,12 @@ fn find_boundary(
   }
   // Для детали ищем и внешнюю цепочку LINE/ARC, даже если попали внутрь отверстия.
   if search.best.is_none() || !contour_only {
+    let active_path = |i: usize| {
+      visible(i)
+        && matches!(&item.primitives[i], Primitive::Path { curves, points, .. } if !curves.is_empty() && points.len() >= 2)
+        && !closed_primitive(&item.primitives[i], tolerance)
+    };
+    let mut neighbors = NeighborSearch::default();
     // Один луч может пройти через разрыв. Проверяем сразу оба направления
     // наименее загруженной оси, затем обходим каждую связную цепочку один раз.
     let seeds = [
@@ -386,15 +392,15 @@ fn find_boundary(
       },
     ]
     .into_iter()
-    .map(|bounds| nearby_primitives(item, expanded(bounds, tolerance)))
+    .map(|bounds| {
+      let mut paths = nearby_primitives(item, expanded(bounds, tolerance));
+      paths.retain(|&i| active_path(i));
+      paths
+    })
     .min_by_key(Vec::len)
     .unwrap_or_default();
     for first in seeds {
-      if visited.contains(&first)
-        || !visible(first)
-        || !matches!(&item.primitives[first], Primitive::Path { curves, .. } if !curves.is_empty())
-        || closed_primitive(&item.primitives[first], tolerance)
-      {
+      if visited.contains(&first) {
         continue;
       }
       if search.work > 100_000 {
@@ -409,22 +415,16 @@ fn find_boundary(
           return Err("Выбранная цепочка связана с большим количеством объектов. Оставьте видимыми только нужные слои.".into());
         }
         for endpoint in primitive_ends(&item.primitives[index]) {
-          let neighbors =
-            nearby_primitives(item, crate::spatial::neighborhood(endpoint, tolerance));
-          search.work += neighbors.len();
+          let candidates = neighbors.query(item, endpoint, tolerance, &active_path);
+          // Считаем и повторные обращения к уже посещённым активным концам.
+          search.work += candidates.len();
           if search.work > 200_000 {
             return Err("Слишком плотная геометрия для локального расчёта. Оставьте видимыми только нужные слои.".into());
           }
-          for neighbor in neighbors {
-            if visited.contains(&neighbor)
-              || !visible(neighbor)
-              || closed_primitive(&item.primitives[neighbor], tolerance)
-            {
-              continue;
-            }
-            if primitive_ends(&item.primitives[neighbor])
-              .iter()
-              .any(|p| distance(*p, endpoint) <= tolerance)
+          for neighbor in candidates {
+            if !visited.contains(&neighbor)
+              && primitive_ends(&item.primitives[neighbor])
+                .any(|p| distance(p, endpoint) <= tolerance)
             {
               visited.insert(neighbor);
               stack.push(neighbor);
@@ -578,13 +578,56 @@ fn nearby_primitives(item: &DrawingItem, bounds: Bounds) -> Vec<usize> {
     .collect()
 }
 
-fn primitive_ends(primitive: &Primitive) -> Vec<Point> {
+#[derive(Default)]
+struct NeighborSearch {
+  discarded: usize,
+  endpoints: Option<SpatialIndex>,
+}
+
+impl NeighborSearch {
+  fn query(
+    &mut self,
+    item: &DrawingItem,
+    endpoint: Point,
+    tolerance: f64,
+    active_path: &impl Fn(usize) -> bool,
+  ) -> Vec<usize> {
+    let bounds = crate::spatial::neighborhood(endpoint, tolerance);
+    // Обычно достаточно готового индекса чертежа. Если приходится многократно
+    // отбрасывать чужие габариты, один раз индексируем только активные концы.
+    if self.discarded >= 50_000 || !item.appearance.snap_index.matches(item.primitives.len()) {
+      let index = self.endpoints.get_or_insert_with(|| {
+        let paths = (0..item.primitives.len()).filter(|&i| active_path(i));
+        SpatialIndex::new(
+          item.primitives.len(),
+          paths.flat_map(|i| {
+            primitive_ends(&item.primitives[i]).map(move |p| (i, Bounds { min: p, max: p }))
+          }),
+        )
+      });
+      let mut candidates = index.query(bounds);
+      candidates.dedup();
+      return candidates;
+    }
+    let mut candidates = nearby_primitives(item, bounds);
+    let total = candidates.len();
+    candidates.retain(|&i| {
+      active_path(i) && primitive_ends(&item.primitives[i]).any(|p| contains_bounds(bounds, p))
+    });
+    self.discarded += total - candidates.len();
+    candidates
+  }
+}
+
+fn primitive_ends(primitive: &Primitive) -> impl Iterator<Item = Point> {
   match primitive {
     Primitive::Path { points, .. } if points.len() >= 2 => {
-      vec![points[0], points[points.len() - 1]]
+      Some([points[0], points[points.len() - 1]])
     }
-    _ => Vec::new(),
+    _ => None,
   }
+  .into_iter()
+  .flatten()
 }
 
 fn closed_primitive(primitive: &Primitive, tolerance: f64) -> bool {
