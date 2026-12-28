@@ -27,6 +27,8 @@ const DEFAULT_LABEL_FONT_SIZE: f32 = 16.0;
 
 mod geometry_ui;
 mod history;
+#[cfg(test)]
+mod measurement_tests;
 mod origin;
 mod space_dimensions;
 mod workspace_ui;
@@ -565,7 +567,7 @@ impl DxfCanvasApp {
     self.focus_requested_finding(rect);
     self.focus_workspace_selection(rect);
 
-    if !self.imports.is_busy() {
+    if !self.imports.is_busy() && self.measurements.pending_elevation().is_none() {
       self.handle_canvas_input(ui, &response, rect);
     }
 
@@ -664,9 +666,12 @@ impl DxfCanvasApp {
             true,
           );
         }
-        let hover = self
-          .measurements
-          .hover_snap(&self.items, transform, pointer);
+        let hover = self.measurements.hover_snap_selected(
+          &self.items,
+          transform,
+          pointer,
+          self.visible_selection(),
+        );
         if self.measurements.tool == Tool::Align
           && let Some(anchor) = self.measurements.start_snap()
           && self
@@ -688,9 +693,10 @@ impl DxfCanvasApp {
         if let Some(snap) = hover {
           paint_snap(&painter, snap, &self.items[snap.item], transform);
         }
-        if let Some(pick) = self
-          .measurements
-          .hover_round(&self.items, transform, pointer)
+        if let Some(pick) =
+          self
+            .measurements
+            .hover_round(&self.items, transform, pointer, self.visible_selection())
         {
           paint_round_highlight(&painter, pick.curve, &self.items[pick.item], transform);
         }
@@ -743,6 +749,15 @@ impl DxfCanvasApp {
   }
 
   fn handle_shortcuts_and_drop(&mut self, context: &egui::Context) {
+    if self.measurements.pending_elevation().is_some() {
+      if context.input_mut(|input| {
+        input.key_pressed(egui::Key::Escape)
+          || input.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, egui::Key::Z))
+      }) {
+        self.measurements.cancel();
+      }
+      return;
+    }
     if self.imports.is_busy() && context.input(|input| input.key_pressed(egui::Key::Escape)) {
       self.cancel_imports();
       return;
@@ -870,11 +885,16 @@ impl eframe::App for DxfCanvasApp {
       .show(root_ui, |ui| self.draw_canvas(ui));
     self.checking.show(&context);
     self.show_workspace_dialogs(&context);
+    crate::measurement_ui::show_elevation_choice(&context, &self.items, &mut self.measurements);
     self.updates.show(&context);
   }
 }
 
-fn region_mode_controls(ui: &mut egui::Ui, measurements: &mut MeasurementState) {
+fn region_mode_controls(
+  ui: &mut egui::Ui,
+  measurements: &mut MeasurementState,
+  items: &[DrawingItem],
+) {
   ui.horizontal_wrapped(|ui| {
     ui.label("Считать:");
     let mut contour_only = measurements.contour_only;
@@ -885,8 +905,24 @@ fn region_mode_controls(ui: &mut egui::Ui, measurements: &mut MeasurementState) 
       );
     ui.label("S — м² · P — м");
     if contour_only != measurements.contour_only {
-      measurements.set_tool(Tool::Region);
-      measurements.contour_only = contour_only;
+      measurements.set_region_mode(items, contour_only);
+    }
+    if let Some((index, count)) = measurements.region_target()
+      && count > 1
+      && let Some(item) = items.get(index)
+    {
+      ui.separator();
+      if ui
+        .button("Другой файл")
+        .on_hover_text(format!(
+          "Чертежей под курсором — {count}. Выбрать следующий."
+        ))
+        .clicked()
+      {
+        measurements.next_region_target();
+      }
+      ui.add(egui::Label::new(format!("№{} · {}", index + 1, item.name)).truncate())
+        .on_hover_text(item.path.display().to_string());
     }
   });
 }
@@ -1199,7 +1235,7 @@ mod tests {
             events,
             ..Default::default()
           },
-          |ui| region_mode_controls(ui, &mut measurements),
+          |ui| region_mode_controls(ui, &mut measurements, &[]),
         );
         output.textures_delta.clear();
         output

@@ -1,8 +1,11 @@
 use crate::geometry::{DrawingItem, MeasureCurve, Point, Primitive, RoundCurve, ViewTransform};
+use crate::region::{ElevationChoices, RegionElevation, RegionHit, pick_region};
 use eframe::egui::Pos2;
 
 const SNAP_RADIUS: f32 = 10.0;
 const SEAM_PRIORITY: f32 = 1.0;
+// При различимых линиях выигрывает ближайшая. При совпадении — выбранный файл.
+const SELECTED_PRIORITY: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapKind {
@@ -47,15 +50,34 @@ pub struct RoundPick {
   pub curve: RoundCurve,
 }
 
+#[cfg(test)]
 pub fn pick_round(
   items: &[DrawingItem],
   transform: ViewTransform,
   pointer: Pos2,
   diameter: bool,
 ) -> Option<RoundPick> {
+  pick_round_selected(items, transform, pointer, diameter, None)
+}
+
+fn drawing_order(len: usize, selected: Option<usize>) -> impl Iterator<Item = usize> {
+  selected
+    .filter(|&index| index < len)
+    .into_iter()
+    .chain((0..len).rev().filter(move |&index| Some(index) != selected))
+}
+
+fn pick_round_selected(
+  items: &[DrawingItem],
+  transform: ViewTransform,
+  pointer: Pos2,
+  diameter: bool,
+  selected: Option<usize>,
+) -> Option<RoundPick> {
   let mut best = None;
-  let mut best_distance = SNAP_RADIUS;
-  for (index, item) in items.iter().enumerate().rev() {
+  let mut best_score = SNAP_RADIUS;
+  for index in drawing_order(items.len(), selected) {
+    let item = &items[index];
     if !item.is_visible() {
       continue;
     }
@@ -75,8 +97,14 @@ pub fn pick_round(
             let distance = transform
               .world_to_screen(item.world_point(nearest))
               .distance(pointer);
-            if distance < best_distance {
-              best_distance = distance;
+            let score = distance
+              - if selected == Some(index) {
+                SELECTED_PRIORITY
+              } else {
+                0.0
+              };
+            if distance < SNAP_RADIUS && score < best_score {
+              best_score = score;
               best = Some(RoundPick {
                 item: index,
                 curve: *curve,
@@ -106,7 +134,7 @@ fn snap_point_from(
   owner: Option<usize>,
   reference: Option<Point>,
 ) -> Option<Snap> {
-  search_snap(items, transform, pointer, owner, reference, None)
+  search_snap(items, transform, pointer, owner, reference, None, None)
 }
 
 fn search_snap(
@@ -116,10 +144,12 @@ fn search_snap(
   owner: Option<usize>,
   reference: Option<Point>,
   moving: Option<Snap>,
+  selected: Option<usize>,
 ) -> Option<Snap> {
   let mut best = None;
   let mut best_score = f32::INFINITY;
-  for (index, item) in items.iter().enumerate().rev() {
+  for index in drawing_order(items.len(), selected) {
+    let item = &items[index];
     if !item.is_visible()
       || owner.is_some_and(|owner| owner != index)
       || moving.is_some_and(|snap| snap.item == index)
@@ -135,7 +165,12 @@ fn search_snap(
       let distance = transform
         .world_to_screen(item.world_point(point))
         .distance(pointer);
-      let score = distance
+      let priority = if selected == Some(index) {
+        SELECTED_PRIORITY
+      } else {
+        0.0
+      };
+      let score = distance - priority
         + match kind {
           SnapKind::Contour => SNAP_RADIUS * 2.0,
           // Стык выигрывает у практически совпадающей привязки, не перехватывая заметно более близкую точку.
@@ -396,6 +431,11 @@ impl Dimension {
           unit
         ));
       }
+      match region.elevation {
+        RegionElevation::Level(z) => text.push_str(&format!("\nУровень {}", level_label(item, z))),
+        RegionElevation::Projection => text.push_str("\nОбщая проекция на плоскость XY"),
+        RegionElevation::SinglePlane => {}
+      }
       return text;
     }
     if matches!(self.kind, DimensionKind::Angle { .. }) {
@@ -440,11 +480,30 @@ pub enum Tool {
   Region,
 }
 
-#[derive(Clone, Debug)]
 enum Draft {
   Start(Snap),
   AngleVertex { first: Snap, vertex: Snap },
   Place(Dimension),
+  Region(RegionSelection),
+}
+
+struct RegionSelection {
+  world: Point,
+  targets: Vec<RegionTarget>,
+  active: usize,
+}
+
+struct RegionTarget {
+  item: usize,
+  hit: Result<RegionHit, String>,
+}
+
+pub fn level_label(item: &DrawingItem, z: f64) -> String {
+  format!(
+    "Z = {} {}",
+    metric_number(z * item.units.factor()),
+    item.units.label()
+  )
 }
 
 #[derive(Default)]
@@ -491,6 +550,22 @@ impl MeasurementState {
     }
   }
 
+  pub fn hover_snap_selected(
+    &self,
+    items: &[DrawingItem],
+    transform: ViewTransform,
+    pointer: Pos2,
+    selected: Option<usize>,
+  ) -> Option<Snap> {
+    if self.draft.is_none()
+      && matches!(self.tool, Tool::Linear | Tool::Angle | Tool::Align)
+      && selected.is_some()
+    {
+      return search_snap(items, transform, pointer, None, None, None, selected);
+    }
+    self.hover_snap(items, transform, pointer)
+  }
+
   pub fn hover_snap(
     &self,
     items: &[DrawingItem],
@@ -503,7 +578,15 @@ impl MeasurementState {
       {
         return None;
       }
-      return search_snap(items, transform, pointer, None, None, self.start_snap());
+      return search_snap(
+        items,
+        transform,
+        pointer,
+        None,
+        None,
+        self.start_snap(),
+        None,
+      );
     }
     if !matches!(self.tool, Tool::Linear | Tool::Angle) {
       return None;
@@ -511,7 +594,7 @@ impl MeasurementState {
     let owner = match self.draft {
       Some(Draft::Start(snap)) => Some(snap.item),
       Some(Draft::AngleVertex { first, .. }) => Some(first.item),
-      Some(Draft::Place(_)) => return None,
+      Some(Draft::Place(_) | Draft::Region(_)) => return None,
       None => None,
     };
     if let Some(start) = self.start_snap()
@@ -528,21 +611,39 @@ impl MeasurementState {
     items: &[DrawingItem],
     transform: ViewTransform,
     pointer: Pos2,
+    selected: Option<usize>,
   ) -> Option<RoundPick> {
     if self.draft.is_some() || !matches!(self.tool, Tool::Diameter | Tool::Radius) {
       return None;
     }
-    pick_round(items, transform, pointer, self.tool == Tool::Diameter)
+    pick_round_selected(
+      items,
+      transform,
+      pointer,
+      self.tool == Tool::Diameter,
+      selected,
+    )
   }
 
+  #[cfg(test)]
   pub fn align_click(
     &mut self,
     items: &mut [DrawingItem],
     view: ViewTransform,
     pointer: Pos2,
   ) -> Option<usize> {
+    self.align_click_selected(items, view, pointer, None)
+  }
+
+  pub fn align_click_selected(
+    &mut self,
+    items: &mut [DrawingItem],
+    view: ViewTransform,
+    pointer: Pos2,
+    selected: Option<usize>,
+  ) -> Option<usize> {
     self.notice = None;
-    let Some(snap) = self.hover_snap(items, view, pointer) else {
+    let Some(snap) = self.hover_snap_selected(items, view, pointer, selected) else {
       self.notice = Some(
         if self.start_snap().is_some() {
           "Укажите привязку на другом чертеже · Esc — отмена"
@@ -587,48 +688,163 @@ impl MeasurementState {
     Some(index)
   }
 
-  pub fn click(&mut self, items: &[DrawingItem], transform: ViewTransform, pointer: Pos2) {
-    self.notice = None;
-    if let Some(Draft::Place(mut dimension)) = self.draft.clone() {
-      if let Some(item) = items.get(dimension.item).filter(|item| item.is_visible()) {
-        dimension.label = item.local_point(transform.screen_to_world(pointer));
-        self.completed.push(dimension);
+  fn begin_region(&mut self, items: &[DrawingItem], world: Point, selected: Option<usize>) {
+    let mut targets = Vec::new();
+    for index in drawing_order(items.len(), selected) {
+      let item = &items[index];
+      if !item.is_visible() {
+        continue;
       }
+      let local = item.local_point(world);
+      let Some(hit) =
+        pick_region(item, local, self.contour_only, RegionElevation::SinglePlane).transpose()
+      else {
+        continue;
+      };
+      targets.push(RegionTarget { item: index, hit });
+    }
+    self.draft = None;
+    let Some(first) = targets.first() else {
+      self.notice = Some("Не найден замкнутый контур. Щёлкните внутри детали и проверьте видимость слоёв, разрывы и разветвления.".into());
+      return;
+    };
+    self.notice = first.hit.as_ref().err().cloned();
+    if targets.len() > 1 || first.hit.is_ok() {
+      self.draft = Some(Draft::Region(RegionSelection {
+        world,
+        targets,
+        active: 0,
+      }));
+    }
+  }
+
+  fn region_selection(&self) -> Option<&RegionSelection> {
+    match &self.draft {
+      Some(Draft::Region(selection)) => Some(selection),
+      _ => None,
+    }
+  }
+
+  pub fn region_target(&self) -> Option<(usize, usize)> {
+    let selection = self.region_selection()?;
+    Some((
+      selection.targets[selection.active].item,
+      selection.targets.len(),
+    ))
+  }
+
+  pub fn next_region_target(&mut self) {
+    if let Some(Draft::Region(selection)) = &mut self.draft {
+      selection.active = (selection.active + 1) % selection.targets.len();
+      self.notice = selection.targets[selection.active]
+        .hit
+        .as_ref()
+        .err()
+        .cloned();
+    }
+  }
+
+  pub fn set_region_mode(&mut self, items: &[DrawingItem], contour_only: bool) {
+    let current = self
+      .region_selection()
+      .map(|s| (s.world, s.targets[s.active].item));
+    self.set_tool(Tool::Region);
+    self.contour_only = contour_only;
+    if let Some((point, index)) = current {
+      self.begin_region(items, point, Some(index));
+    }
+  }
+
+  pub fn pending_elevation(&self) -> Option<(usize, &ElevationChoices)> {
+    let selection = self.region_selection()?;
+    let target = &selection.targets[selection.active];
+    let Ok(RegionHit::Choose(choices)) = &target.hit else {
+      return None;
+    };
+    Some((target.item, choices))
+  }
+
+  pub fn choose_elevation(&mut self, items: &[DrawingItem], choice: RegionElevation) {
+    let Some((index, choices)) = self.pending_elevation() else {
+      return;
+    };
+    if !matches!(choice, RegionElevation::Projection)
+      && !matches!(choice, RegionElevation::Level(z) if choices.levels.contains(&z))
+    {
+      return;
+    }
+    let Some(item) = items.get(index).filter(|item| item.is_visible()) else {
+      self.cancel();
+      return;
+    };
+    let Some(Draft::Region(selection)) = &mut self.draft else {
+      return;
+    };
+    let point = item.local_point(selection.world);
+    match pick_region(item, point, self.contour_only, choice) {
+      Ok(Some(hit)) => {
+        selection.targets[selection.active].hit = Ok(hit);
+        self.notice = None;
+      }
+      Ok(None) => {
+        self.notice = Some("На выбранном уровне в этой точке нет замкнутого контура.".into())
+      }
+      Err(error) => self.notice = Some(error),
+    }
+  }
+
+  fn placement(&self, items: &[DrawingItem], world: Point) -> Option<Dimension> {
+    match self.draft.as_ref()? {
+      Draft::Place(dimension) => {
+        let item = items.get(dimension.item).filter(|item| item.is_visible())?;
+        let mut result = dimension.clone();
+        result.label = item.local_point(world);
+        Some(result)
+      }
+      Draft::Region(selection) => {
+        let target = &selection.targets[selection.active];
+        let Ok(RegionHit::Ready(region)) = &target.hit else {
+          return None;
+        };
+        let item = items.get(target.item).filter(|item| item.is_visible())?;
+        Some(Dimension {
+          item: target.item,
+          label: item.local_point(world),
+          approximate: region.approximate,
+          kind: DimensionKind::Region(region.clone()),
+        })
+      }
+      _ => None,
+    }
+  }
+
+  #[cfg(test)]
+  pub fn click(&mut self, items: &[DrawingItem], transform: ViewTransform, pointer: Pos2) {
+    self.click_selected(items, transform, pointer, None);
+  }
+
+  pub fn click_selected(
+    &mut self,
+    items: &[DrawingItem],
+    transform: ViewTransform,
+    pointer: Pos2,
+    selected: Option<usize>,
+  ) {
+    if self.pending_elevation().is_some() {
+      return;
+    }
+    self.notice = None;
+    let world = transform.screen_to_world(pointer);
+    if let Some(dimension) = self.placement(items, world) {
+      self.completed.push(dimension);
       self.draft = None;
       return;
     }
     if self.tool == Tool::Region {
-      for (index, item) in items.iter().enumerate().rev() {
-        if !item.is_visible() {
-          continue;
-        }
-        let local = item.local_point(transform.screen_to_world(pointer));
-        let b = item.canvas_bounds();
-        if local.x < b.min.x || local.x > b.max.x || local.y < b.min.y || local.y > b.max.y {
-          continue;
-        }
-        let measured = if self.contour_only {
-          crate::region::measure_contour(item, local)
-        } else {
-          crate::region::measure_region(item, local)
-        };
-        match measured {
-          Ok(region) => {
-            self.draft = Some(Draft::Place(Dimension {
-              item: index,
-              label: local,
-              approximate: region.approximate,
-              kind: DimensionKind::Region(std::sync::Arc::new(region)),
-            }));
-          }
-          Err(error) => self.notice = Some(error),
-        }
-        return;
-      }
-      self.notice = Some("Щёлкните внутри замкнутой детали на видимом слое.".into());
+      self.begin_region(items, world, selected);
       return;
     }
-    if let Some(snap) = self.hover_snap(items, transform, pointer) {
+    if let Some(snap) = self.hover_snap_selected(items, transform, pointer, selected) {
       if let Some(Draft::AngleVertex { first, vertex }) = self.draft {
         if distance(vertex.point, snap.point) > 1e-9 {
           self.draft = Some(Draft::Place(angle_dimension(first, vertex, snap)));
@@ -651,7 +867,7 @@ impl MeasurementState {
       } else {
         self.draft = Some(Draft::Start(snap));
       }
-    } else if let Some(pick) = self.hover_round(items, transform, pointer) {
+    } else if let Some(pick) = self.hover_round(items, transform, pointer, selected) {
       let local = items[pick.item].local_point(transform.screen_to_world(pointer));
       self.draft = Some(Draft::Place(Dimension::round(
         pick,
@@ -671,13 +887,8 @@ impl MeasurementState {
       return None;
     }
     match &self.draft {
-      Some(Draft::Place(dimension)) => {
-        let mut result = dimension.clone();
-        result.label = items
-          .get(result.item)
-          .filter(|item| item.is_visible())?
-          .local_point(transform.screen_to_world(pointer));
-        Some(result)
+      Some(Draft::Place(_) | Draft::Region(_)) => {
+        self.placement(items, transform.screen_to_world(pointer))
       }
       Some(Draft::Start(start)) => {
         if self.tool == Tool::Angle {
@@ -735,7 +946,12 @@ impl MeasurementState {
     match (&self.draft, self.tool) {
       (Some(Draft::Start(_)), Tool::Align) => "Укажите точку на другом чертеже · Esc — отмена",
       (_, Tool::Align) => "Укажите точку на чертеже, который нужно переместить",
-      (Some(Draft::Place(_)), _) => "Расположите размер и щёлкните · Esc — отмена",
+      (Some(Draft::Region(_)), _) if self.pending_elevation().is_some() => {
+        "Выберите уровень Z или общую проекцию · Esc — отмена"
+      }
+      (Some(Draft::Place(_) | Draft::Region(_)), _) => {
+        "Расположите размер и щёлкните · Esc — отмена"
+      }
       (Some(Draft::Start(_)), Tool::Angle) => {
         "Угол: выберите вершину (вторую точку) · Esc — отмена"
       }
