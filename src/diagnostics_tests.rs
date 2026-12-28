@@ -16,18 +16,11 @@ fn drawing() -> Drawing {
 }
 
 fn imported(drawing: Drawing) -> DrawingItem {
-  let stamp = std::time::SystemTime::now()
-    .duration_since(std::time::UNIX_EPOCH)
-    .unwrap()
-    .as_nanos();
-  let path = std::env::temp_dir().join(format!(
-    "dxf_diagnostics_{}_{stamp}.dxf",
-    std::process::id()
-  ));
+  // На Windows одновременно начатые проверки могут получить одинаковое системное время.
+  let directory = tempfile::tempdir().unwrap();
+  let path = directory.path().join("diagnostics.dxf");
   drawing.save_file(&path).unwrap();
-  let result = crate::dxf_import::load_dxf(&path).unwrap();
-  std::fs::remove_file(path).unwrap();
-  result
+  crate::dxf_import::load_dxf(&path).unwrap()
 }
 
 fn line(drawing: &mut Drawing, a: (f64, f64), b: (f64, f64)) {
@@ -292,6 +285,33 @@ fn problem_drawing() -> Drawing {
 
 pub(crate) fn problem_areas() -> DrawingItem {
   imported(problem_drawing())
+}
+
+pub(crate) fn repeated_short_paths() -> DrawingItem {
+  let mut d = drawing();
+  let polyline = LwPolyline {
+    vertices: (0..=721)
+      .map(|i| dxf::LwPolylineVertex {
+        x: i as f64 * 0.05,
+        y: 1.,
+        ..Default::default()
+      })
+      .collect(),
+    ..Default::default()
+  };
+  d.add_block(dxf::Block {
+    name: "PATH".into(),
+    entities: vec![Entity::new(EntityType::LwPolyline(polyline))],
+    ..Default::default()
+  });
+  for x in [0., 100.] {
+    d.add_entity(Entity::new(EntityType::Insert(dxf::entities::Insert {
+      name: "PATH".into(),
+      location: dxf::Point::new(x, 0., 0.),
+      ..Default::default()
+    })));
+  }
+  imported(d)
 }
 
 fn marks_primitive(marker: &Marker, index: usize) -> bool {
@@ -998,4 +1018,73 @@ fn area_keeps_a_joint_just_outside_the_selection_and_does_not_cut_a_circle() {
   assert_eq!(report.count(IssueKind::Intersection), 1);
   assert_eq!(report.count(IssueKind::ShortSegment), 0);
   assert_eq!(report.elevation.checked, 2);
+}
+
+#[test]
+fn object_rows_keep_categories_separate_and_never_guess_a_point_owner() {
+  use crate::diagnostics::DiagnosticReport;
+  let item = repeated_short_paths();
+  let mut report = DiagnosticReport::default();
+  for curve in [0, 1] {
+    for kind in [IssueKind::ShortSegment, IssueKind::Duplicate] {
+      report.add(
+        kind,
+        Marker::Curve {
+          primitive: 0,
+          curve,
+        },
+        format!("Участок {curve}"),
+      );
+    }
+    report.add(
+      IssueKind::Intersection,
+      Marker::Point(Point::default()),
+      "Контакт".into(),
+    );
+  }
+  report.prepare(&item, None);
+  assert_eq!(report.objects.count(None), 4);
+  assert_eq!(report.objects.members(None, 0), [0, 3]);
+  assert_eq!(report.objects.members(None, 1), [1, 4]);
+  assert_eq!(report.objects.members(None, 2), [2]);
+  assert_eq!(report.objects.members(None, 3), [5]);
+  let duplicate = Some(IssueKind::Duplicate);
+  assert_eq!(report.objects.count(duplicate), 1);
+  assert_eq!(report.objects.locate(duplicate, 4), Some((0, 1)));
+  assert_eq!(report.objects.locate(duplicate, 3), None);
+  assert_eq!(report.filtered_count(duplicate), 2);
+  assert_eq!(report.filtered_count(None), 6);
+}
+
+#[test]
+fn object_rows_follow_real_markers_after_area_filtering_and_hiding_a_file() {
+  use crate::diagnostics::DiagnosticReport;
+  let item = repeated_short_paths();
+  let area = crate::spatial::neighborhood(item.world_point(Point::new(128., 1.)), 2.);
+  let report = check_area(&item, area);
+  let filter = Some(IssueKind::ShortSegment);
+  assert_eq!(report.objects.count(filter), 1);
+  let rows = report.objects.members(filter, 0);
+  assert!(rows.len() > 20);
+  for &i in rows {
+    assert_eq!(report.sources[i], Some(1));
+    assert!(matches!(
+      report.findings[i].marker,
+      Marker::Curve { primitive: 1, .. }
+    ));
+  }
+  let mut state = DiagnosticsState::default();
+  state.enabled = true;
+  state.reports = vec![DiagnosticReport::skipped(), report];
+  state.set_filter(filter);
+  let count = state.reports[1].filtered_count(filter);
+  assert!(state.navigate(false));
+  assert_eq!(state.selected.unwrap().item, 1);
+  assert_eq!(state.navigation_position(), (count, count));
+  state.invalidate();
+  state.reports = vec![analyze(&item), DiagnosticReport::skipped()];
+  assert_eq!(state.filter, filter);
+  assert!(state.navigate(true));
+  assert_eq!(state.selected.unwrap().item, 0);
+  assert_eq!(state.navigation_position(), (1, 1442));
 }

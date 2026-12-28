@@ -279,77 +279,245 @@ pub fn show_file_report(
     );
     return None;
   }
-  let mut clicked = None;
   let count = report.filtered_count(filter);
-  let id = ui.make_persistent_id(("diagnostics_page", index, filter.map(|k| k as u8)));
-  let (previous, mut page) = ui
-    .data(|d| d.get_temp::<(Option<usize>, usize)>(id))
+  let rows = report.objects.count(filter);
+  let id = ui.make_persistent_id(("diagnostics_page", index));
+  let mut page = ui
+    .data(|d| d.get_temp::<ReportPage>(id))
     .unwrap_or_default();
-  let selection_changed = selected.is_some() && previous != selected;
-  let last = count.saturating_sub(1) / PAGE_SIZE;
-  if selection_changed && let Some(row) = selected.and_then(|s| report.position(filter, s)) {
-    page = row / PAGE_SIZE;
-  }
-  page = page.min(last);
+  let changed = page.update(report, selected, filter);
+  let mut clicked = None;
   egui::CollapsingHeader::new(format!("Замечания: {count} / {}", report.findings.len()))
     .id_salt(("dxf_check", index))
-    .open(selection_changed.then_some(true))
+    .open(changed.then_some(true))
     .default_open(true)
     .show(ui, |ui| {
       if count == 0 {
         ui.label("Нет замечаний выбранной категории");
         return;
       }
-      if last > 0 {
-        ui.horizontal_wrapped(|ui| {
-          if ui
-            .add_enabled(page > 0, egui::Button::new("«"))
-            .on_hover_text("Первая страница")
-            .clicked()
-          {
-            page = 0;
-          }
-          if ui
-            .add_enabled(page > 0, egui::Button::new("‹"))
-            .on_hover_text("Предыдущая страница")
-            .clicked()
-          {
-            page -= 1;
-          }
-          ui.label(format!("{} / {}", page + 1, last + 1));
-          if ui
-            .add_enabled(page < last, egui::Button::new("›"))
-            .on_hover_text("Следующая страница")
-            .clicked()
-          {
-            page += 1;
-          }
-          if ui
-            .add_enabled(page < last, egui::Button::new("»"))
-            .on_hover_text("Последняя страница")
-            .clicked()
-          {
-            page = last;
-          }
-        });
+      if rows < count {
+        ui.small(format!(
+          "Строк после группировки: {rows}. Раскройте элемент для выбора места."
+        ));
+      } else {
+        ui.small("Нажмите на замечание, чтобы увидеть его на холсте.");
       }
-      ui.small("Нажмите на замечание, чтобы увидеть его на холсте.");
-      for row in page * PAGE_SIZE..((page + 1) * PAGE_SIZE).min(count) {
-        let Some(index) = report.row(filter, row) else {
+      if page_controls(ui, &mut page.outer, rows) {
+        page.expanded = None;
+      }
+      for row in page_range(page.outer, rows) {
+        let members = report.objects.members(filter, row);
+        let first = members[0];
+        if members.len() == 1 {
+          if show_finding(ui, report, first, selected, changed, None) {
+            clicked = Some(first);
+          }
           continue;
-        };
-        let finding = &report.findings[index];
-        let response = finding_button(ui, finding, index, selected == Some(index), report.profile);
-        if selection_changed && selected == Some(index) {
-          response.scroll_to_me(Some(egui::Align::Center));
         }
-        if response.clicked() {
-          clicked = Some(index);
+        let finding = &report.findings[first];
+        let expanded = page.expanded == Some(row);
+        let label = format!(
+          "{} Элемент {} · {}",
+          if expanded { "−" } else { "+" },
+          report.sources[first].unwrap() + 1,
+          group_count(finding.kind, members.len())
+        );
+        if ui
+          .add(
+            egui::Button::selectable(
+              expanded,
+              RichText::new(label).color(color(ui.ctx(), finding.kind)),
+            )
+            .wrap(),
+          )
+          .on_hover_text(if expanded {
+            "Свернуть группу"
+          } else {
+            "Показать места этого элемента"
+          })
+          .clicked()
+        {
+          page.expanded = (!expanded).then_some(row);
+          page.inner = selected
+            .and_then(|i| members.binary_search(&i).ok())
+            .unwrap_or(0)
+            / PAGE_SIZE;
+        }
+        if page.expanded == Some(row) {
+          ui.indent(("diagnostic_object", first), |ui| {
+            if members.len() > PAGE_SIZE {
+              ui.horizontal_wrapped(|ui| {
+                ui.label("Место в группе");
+                let mut number = selected
+                  .and_then(|i| members.binary_search(&i).ok())
+                  .filter(|i| *i / PAGE_SIZE == page.inner)
+                  .unwrap_or(page.inner * PAGE_SIZE)
+                  + 1;
+                if ui
+                  .add(egui::DragValue::new(&mut number).range(1..=members.len()))
+                  .on_hover_text("Введите номер места, чтобы перейти к нему.")
+                  .changed()
+                {
+                  page.inner = (number - 1) / PAGE_SIZE;
+                  clicked = Some(members[number - 1]);
+                }
+                ui.label(format!("из {}", members.len()));
+              });
+              page_controls(ui, &mut page.inner, members.len());
+            }
+            for member in page_range(page.inner, members.len()) {
+              let finding = members[member];
+              if show_finding(ui, report, finding, selected, changed, Some(member)) {
+                clicked = Some(finding);
+              }
+            }
+          });
         }
       }
     });
-  ui.data_mut(|d| d.insert_temp(id, (selected, page)));
+  ui.data_mut(|d| d.insert_temp(id, page));
   clicked
+}
+
+#[derive(Clone, Default)]
+struct ReportPage {
+  report: Option<std::sync::Arc<()>>,
+  filter: Option<IssueKind>,
+  selection: Option<usize>,
+  navigation: u64,
+  outer: usize,
+  expanded: Option<usize>,
+  inner: usize,
+}
+
+impl ReportPage {
+  fn update(
+    &mut self,
+    report: &DiagnosticReport,
+    selected: Option<usize>,
+    filter: Option<IssueKind>,
+  ) -> bool {
+    let reset = self.filter != filter
+      || self
+        .report
+        .as_ref()
+        .is_none_or(|token| !std::sync::Arc::ptr_eq(token, &report.view.identity));
+    if reset {
+      *self = Self {
+        report: Some(report.view.identity.clone()),
+        filter,
+        ..Default::default()
+      };
+    }
+    // Номер может не измениться при повторном выборе того же замечания после сворачивания.
+    let moved = self.selection != selected || self.navigation != report.view.navigation;
+    self.selection = selected;
+    self.navigation = report.view.navigation;
+    if moved && let Some((row, member)) = selected.and_then(|i| report.objects.locate(filter, i)) {
+      self.outer = row / PAGE_SIZE;
+      self.expanded = (report.objects.members(filter, row).len() > 1).then_some(row);
+      self.inner = member / PAGE_SIZE;
+      return true;
+    }
+    reset
+  }
+}
+
+fn page_range(page: usize, count: usize) -> std::ops::Range<usize> {
+  page * PAGE_SIZE..((page + 1) * PAGE_SIZE).min(count)
+}
+
+fn page_controls(ui: &mut egui::Ui, page: &mut usize, count: usize) -> bool {
+  if count <= PAGE_SIZE {
+    return false;
+  }
+  let previous = *page;
+  let pages = count.div_ceil(PAGE_SIZE);
+  let mut number = previous + 1;
+  ui.horizontal_wrapped(|ui| {
+    if ui
+      .add_enabled(number > 1, egui::Button::new("«"))
+      .on_hover_text("Первая страница")
+      .clicked()
+    {
+      number = 1;
+    }
+    if ui
+      .add_enabled(number > 1, egui::Button::new("‹"))
+      .on_hover_text("Предыдущая страница")
+      .clicked()
+    {
+      number -= 1;
+    }
+    ui.add(egui::DragValue::new(&mut number).range(1..=pages))
+      .on_hover_text("Введите номер страницы");
+    ui.label(format!("/ {pages}"));
+    if ui
+      .add_enabled(number < pages, egui::Button::new("›"))
+      .on_hover_text("Следующая страница")
+      .clicked()
+    {
+      number += 1;
+    }
+    if ui
+      .add_enabled(number < pages, egui::Button::new("»"))
+      .on_hover_text("Последняя страница")
+      .clicked()
+    {
+      number = pages;
+    }
+  });
+  *page = number - 1;
+  previous != *page
+}
+
+fn group_count(kind: IssueKind, count: usize) -> String {
+  let forms = match kind {
+    IssueKind::ShortSegment => ["короткий участок", "коротких участка", "коротких участков"],
+    IssueKind::Duplicate => [
+      "совпадающий участок",
+      "совпадающих участка",
+      "совпадающих участков",
+    ],
+    IssueKind::OpenContour => ["свободный конец", "свободных конца", "свободных концов"],
+    IssueKind::Intersection => ["самопересечение", "самопересечения", "самопересечений"],
+    IssueKind::PartialOverlap => [
+      "частичное наложение",
+      "частичных наложения",
+      "частичных наложений",
+    ],
+    _ => return format!("{} · {count}", kind.label()),
+  };
+  let form = match (count % 100, count % 10) {
+    (11..=14, _) => 2,
+    (_, 1) => 0,
+    (_, 2..=4) => 1,
+    _ => 2,
+  };
+  format!("{count} {}", forms[form])
+}
+
+fn show_finding(
+  ui: &mut egui::Ui,
+  report: &DiagnosticReport,
+  index: usize,
+  selected: Option<usize>,
+  changed: bool,
+  member: Option<usize>,
+) -> bool {
+  let response = finding_button(
+    ui,
+    &report.findings[index],
+    index,
+    selected == Some(index),
+    report.profile,
+    member,
+  );
+  if changed && selected == Some(index) {
+    response.scroll_to_me(Some(egui::Align::Center));
+  }
+  response.clicked()
 }
 
 fn finding_button(
@@ -358,18 +526,23 @@ fn finding_button(
   index: usize,
   selected: bool,
   profile: CheckProfile,
+  member: Option<usize>,
 ) -> egui::Response {
+  let label = match member {
+    Some(member) => format!("{}. №{} · {}", member + 1, index + 1, finding.detail),
+    None => format!(
+      "{}. {} · {} — {}",
+      index + 1,
+      finding.kind.severity(profile).label(),
+      finding.kind.label(),
+      finding.detail
+    ),
+  };
   ui.add(
     egui::Button::new(
-      RichText::new(format!(
-        "{}. {} · {} — {}",
-        index + 1,
-        finding.kind.severity(profile).label(),
-        finding.kind.label(),
-        finding.detail
-      ))
-      .small()
-      .color(color(ui.ctx(), finding.kind)),
+      RichText::new(label)
+        .small()
+        .color(color(ui.ctx(), finding.kind)),
     )
     .wrap()
     .selected(selected)
@@ -669,6 +842,213 @@ fn transformed_marker_rect(
 mod tests {
   use super::*;
 
+  fn render_groups(
+    context: &egui::Context,
+    report: &DiagnosticReport,
+    selected: Option<usize>,
+    click: Option<(egui::Pos2, bool)>,
+  ) -> (Vec<(String, Rect)>, Option<usize>) {
+    let events = click
+      .map(|(pos, pressed)| {
+        vec![
+          egui::Event::PointerMoved(pos),
+          egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+          },
+        ]
+      })
+      .unwrap_or_default();
+    let mut clicked = None;
+    let mut output = context.run_ui(
+      egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(
+          egui::Pos2::ZERO,
+          Vec2::new(320., 3200.),
+        )),
+        events,
+        ..Default::default()
+      },
+      |ui| {
+        ui.set_width(280.);
+        clicked = show_file_report(ui, report, 0, selected, Some(IssueKind::ShortSegment));
+      },
+    );
+    output.textures_delta.clear();
+    let labels = output
+      .shapes
+      .iter()
+      .filter_map(|shape| {
+        if let egui::Shape::Text(text) = &shape.shape {
+          Some((
+            text.galley.job.text.clone(),
+            Rect::from_min_size(text.pos, text.galley.size()),
+          ))
+        } else {
+          None
+        }
+      })
+      .collect();
+    (labels, clicked)
+  }
+
+  fn click_group_text(
+    context: &egui::Context,
+    report: &DiagnosticReport,
+    selected: Option<usize>,
+    label: &str,
+  ) -> Option<usize> {
+    let (labels, _) = render_groups(context, report, selected, None);
+    let center = labels
+      .iter()
+      .find(|(text, _)| text.contains(label))
+      .unwrap_or_else(|| panic!("Не видно строки «{label}»: {labels:?}"))
+      .1
+      .center();
+    render_groups(context, report, selected, Some((center, true)));
+    render_groups(context, report, selected, Some((center, false))).1
+  }
+
+  #[test]
+  fn navigation_opens_the_exact_member_across_pages_and_insertions_in_both_directions() {
+    let item = crate::diagnostics_tests::repeated_short_paths();
+    let mut state = DiagnosticsState::default();
+    state.toggle(std::slice::from_ref(&item));
+    let filter = Some(IssueKind::ShortSegment);
+    state.set_filter(filter);
+    let context = egui::Context::default();
+    for row in [0, 19, 20, 359, 360, 719, 720, 721, 1441] {
+      for forward in [true, false] {
+        let previous = if forward {
+          (row + 1441) % 1442
+        } else {
+          (row + 1) % 1442
+        };
+        assert!(state.select(0, previous));
+        assert!(state.navigate(forward));
+        assert_eq!(state.navigation_position(), (row + 1, 1442));
+        assert_eq!(state.take_focus_request().unwrap().finding, row);
+        assert_eq!(state.filter, filter);
+        let report = &state.reports[0];
+        let (group, member) = (row / 721, row % 721);
+        assert_eq!(report.objects.locate(filter, row), Some((group, member)));
+        let (labels, _) = render_groups(&context, report, Some(row), None);
+        let prefix = format!("{}. №{} ·", member + 1, row + 1);
+        assert!(
+          labels.iter().any(|(text, _)| text.starts_with(&prefix)),
+          "{prefix} {labels:?}"
+        );
+        assert_eq!(
+          labels
+            .iter()
+            .filter(|(s, _)| s.contains("Короткий участок:"))
+            .count(),
+          page_range(member / PAGE_SIZE, 721).len()
+        );
+        assert!(matches!(report.findings[row].marker,
+          Marker::Curve { primitive, curve } if primitive == group && curve == member));
+        let center = report.findings[row]
+          .marker
+          .focus_bounds(&item)
+          .unwrap()
+          .center();
+        assert!((center.x - (100. * group as f64 + (member as f64 + 0.5) * 0.05)).abs() < 1e-7);
+      }
+    }
+  }
+
+  #[test]
+  fn manual_collapse_persists_until_an_explicit_reselection_and_clicks_return_original_ids() {
+    let item = crate::diagnostics_tests::repeated_short_paths();
+    let mut state = DiagnosticsState::default();
+    state.toggle(&[item]);
+    state.set_filter(Some(IssueKind::ShortSegment));
+    let context = egui::Context::default();
+    assert!(state.select(0, 360));
+    let report = &state.reports[0];
+    click_group_text(&context, report, Some(360), "Элемент 1 ·");
+    let (labels, _) = render_groups(&context, report, Some(360), None);
+    assert!(!labels.iter().any(|(s, _)| s.contains("Короткий участок:")));
+    assert!(state.select(0, 360));
+    let report = &state.reports[0];
+    assert_eq!(
+      click_group_text(&context, report, Some(360), "362. №362 ·"),
+      Some(361)
+    );
+    click_group_text(&context, report, Some(360), "Элемент 2 ·");
+    assert_eq!(
+      click_group_text(&context, report, Some(360), "1. №722 ·"),
+      Some(721)
+    );
+    let (labels, _) = render_groups(&context, &report.clone(), None, None);
+    assert!(!labels.iter().any(|(s, _)| s.contains("Короткий участок:")));
+  }
+
+  #[test]
+  fn changing_space_or_refreshing_an_equal_report_never_inherits_expansion() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("groups.dxf");
+    let polyline = "90\n3\n70\n0\n10\n0\n20\n0\n10\n0.05\n20\n0\n10\n0.1\n20\n0\n";
+    std::fs::write(&path, format!(
+      "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n{polyline}0\nLWPOLYLINE\n67\n1\n410\nLayout1\n{polyline}0\nENDSEC\n0\nEOF\n"
+    )).unwrap();
+    let mut item = crate::dxf_import::load_dxf(&path).unwrap();
+    let context = egui::Context::default();
+    for sheet in [0, 1, 1, 0] {
+      crate::cad_scene::select_space(&mut item, sheet).unwrap();
+      let report = crate::diagnostics::analyze(&item);
+      let (labels, _) = render_groups(&context, &report, None, None);
+      assert!(
+        labels
+          .iter()
+          .any(|(s, _)| s.contains("+ Элемент 1 · 2 коротких участка"))
+      );
+      click_group_text(&context, &report, None, "Элемент 1 ·");
+      let (labels, _) = render_groups(&context, &report, None, None);
+      assert_eq!(
+        labels
+          .iter()
+          .filter(|(s, _)| s.contains("Короткий участок:"))
+          .count(),
+        2
+      );
+    }
+  }
+
+  #[test]
+  fn repeated_insertions_are_separate_collapsed_groups_before_navigation() {
+    let item = crate::diagnostics_tests::repeated_short_paths();
+    let report = crate::diagnostics::analyze(&item);
+    assert_eq!(report.count(IssueKind::ShortSegment), 1442);
+    let context = egui::Context::default();
+    let mut output = context.run_ui(Default::default(), |ui| {
+      show_file_report(ui, &report, 0, None, Some(IssueKind::ShortSegment));
+    });
+    output.textures_delta.clear();
+    let labels: Vec<_> = output
+      .shapes
+      .iter()
+      .filter_map(|shape| {
+        if let egui::Shape::Text(text) = &shape.shape {
+          Some(text.galley.job.text.as_str())
+        } else {
+          None
+        }
+      })
+      .collect();
+    for index in [1, 2] {
+      assert!(
+        labels
+          .iter()
+          .any(|text| text.contains(&format!("Элемент {index} · 721 короткий участок"))),
+        "{labels:?}"
+      );
+    }
+    assert!(!labels.iter().any(|text| text.contains("Короткий участок:")));
+  }
+
   #[test]
   fn changing_the_view_does_not_move_a_pinned_area_or_reset_the_plan_profile() {
     let context = egui::Context::default();
@@ -713,6 +1093,7 @@ mod tests {
       "Достигнут лимит".into(),
     );
     report.limited = true;
+    report.prepare(&crate::diagnostics_tests::problem_areas(), None);
     let mut state = DiagnosticsState::default();
     state.enabled = true;
     state.reports.push(report);
@@ -775,7 +1156,7 @@ mod tests {
     let mut rect = Rect::NOTHING;
     let mut output = context.run_ui(Default::default(), |ui| {
       ui.set_width(240.0);
-      rect = finding_button(ui, &finding, 0, false, CheckProfile::Detail).rect;
+      rect = finding_button(ui, &finding, 0, false, CheckProfile::Detail, None).rect;
     });
     output.textures_delta.clear();
     assert!(rect.height() > 30.0);
@@ -796,7 +1177,7 @@ mod tests {
         },
         |ui| {
           ui.set_width(240.0);
-          clicked |= finding_button(ui, &finding, 0, false, CheckProfile::Detail).clicked();
+          clicked |= finding_button(ui, &finding, 0, false, CheckProfile::Detail, None).clicked();
         },
       );
       output.textures_delta.clear();
