@@ -8,8 +8,18 @@ use crate::{
   spatial::SpatialIndex,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RegionElevation {
+  #[default]
+  SinglePlane,
+  // Высота хранится в исходных единицах чертежа, как площадь и периметр.
+  Level(f64),
+  Projection,
+}
+
 #[derive(Clone, Debug)]
 pub struct RegionMeasurement {
+  pub elevation: RegionElevation,
   pub area: f64,
   pub perimeter: f64,
   pub holes: usize,
@@ -83,6 +93,7 @@ pub fn measure_region(item: &DrawingItem, point: Point) -> Result<RegionMeasurem
     selected.iter().map(|i| (*i, boundaries[*i].bounds)),
   );
   let mut result = RegionMeasurement {
+    elevation: RegionElevation::SinglePlane,
     area: 0.0,
     perimeter: 0.0,
     holes: 0,
@@ -221,6 +232,7 @@ pub fn measure_contour(item: &DrawingItem, point: Point) -> Result<RegionMeasure
     );
   }
   Ok(RegionMeasurement {
+    elevation: RegionElevation::SinglePlane,
     area: boundary.area,
     perimeter: boundary.perimeter,
     approximate: boundary.approximate,

@@ -1415,6 +1415,7 @@ mod tests {
       ),
     ));
     dimension.kind = DimensionKind::Region(Arc::new(RegionMeasurement {
+      elevation: crate::region::RegionElevation::SinglePlane,
       area: 1.0,
       perimeter: 1.0,
       holes: 0,
