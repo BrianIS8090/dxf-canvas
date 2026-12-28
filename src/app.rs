@@ -31,6 +31,7 @@ mod history;
 mod measurement_tests;
 mod origin;
 mod project;
+mod properties;
 mod space_dimensions;
 #[cfg(test)]
 mod visibility_tests;
@@ -362,6 +363,9 @@ impl DxfCanvasApp {
           if primary_pressed {
             let view = self.transform(canvas_rect);
             self.measurement_click(view, pointer);
+            if let Some((index, _)) = self.measurements.region_target() {
+              self.selected_item = Some(index);
+            }
           }
         }
         if ui.input(|input| input.pointer.button_pressed(PointerButton::Secondary)) {
@@ -589,6 +593,12 @@ impl DxfCanvasApp {
         self.handle_canvas_input(ui, &response, rect);
       }
     }
+    // Панель рисуется раньше холста. Для выбора участка нужен фактически показанный вид.
+    let view = self.transform(rect);
+    self.workspace.current_view = Bounds::from_points([
+      view.screen_to_world(rect.left_bottom()),
+      view.screen_to_world(rect.right_top()),
+    ]);
 
     if self.items.is_empty() {
       draw_empty_state(ui, &painter, rect);
@@ -912,7 +922,9 @@ impl eframe::App for DxfCanvasApp {
     self.checking.show(&context);
     self.show_workspace_dialogs(&context);
     if !self.project.modal() {
+      let before = self.measurements.region_target();
       crate::measurement_ui::show_elevation_choice(&context, &self.items, &mut self.measurements);
+      self.follow_region_target(before);
     }
     self.updates.show(&context);
     self.show_project_dialogs(&context);

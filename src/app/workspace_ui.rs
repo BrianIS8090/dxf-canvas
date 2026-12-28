@@ -11,10 +11,14 @@ enum InspectorTab {
 }
 
 #[cfg(test)]
+#[path = "inspector_tests.rs"]
+mod inspector_tests;
+
+#[cfg(test)]
 mod tests {
   use super::*;
 
-  fn frame(
+  pub(super) fn frame(
     app: &mut DxfCanvasApp,
     context: &egui::Context,
     width: f32,
@@ -37,7 +41,12 @@ mod tests {
     output
   }
 
-  fn click_label(app: &mut DxfCanvasApp, context: &egui::Context, width: f32, label: &str) {
+  pub(super) fn click_label(
+    app: &mut DxfCanvasApp,
+    context: &egui::Context,
+    width: f32,
+    label: &str,
+  ) {
     let _ = frame(app, context, width, vec![]);
     let output = frame(app, context, width, vec![]);
     let point = context
@@ -560,6 +569,9 @@ enum ClearTarget {
 pub(super) struct WorkspaceUi {
   tab: InspectorTab,
   file_filter: String,
+  pub(super) unit_prompt: Option<properties::UnitPrompt>,
+  pub(super) current_view: Option<Bounds>,
+  properties_open: bool,
   pub(super) layer_owner: Option<usize>,
   pub(super) help_open: bool,
   clear_target: Option<ClearTarget>,
@@ -576,6 +588,9 @@ impl Default for WorkspaceUi {
     Self {
       tab: InspectorTab::Files,
       file_filter: String::new(),
+      unit_prompt: None,
+      current_view: None,
+      properties_open: false,
       layer_owner: None,
       help_open: false,
       clear_target: None,
@@ -590,6 +605,15 @@ impl Default for WorkspaceUi {
 }
 
 impl DxfCanvasApp {
+  pub(super) fn follow_region_target(&mut self, before: Option<(usize, usize)>) {
+    let target = self.measurements.region_target();
+    if before != target
+      && let Some((index, _)) = target
+    {
+      self.selected_item = Some(index);
+    }
+  }
+
   fn toggle_check(&mut self) {
     if self.diagnostics.enabled {
       self.checking.cancel();
@@ -892,7 +916,9 @@ impl DxfCanvasApp {
         });
         if self.measurements.tool == Tool::Region {
           ui.separator();
+          let before = self.measurements.region_target();
           region_mode_controls(ui, &mut self.measurements, &self.items);
+          self.follow_region_target(before);
         }
       });
   }
@@ -1005,6 +1031,9 @@ impl DxfCanvasApp {
     let mut visibility = None;
     let mut focus = None;
     let mut scale_change = None;
+    let mut space_change = None;
+    let mut unit_change = None;
+    let mut measure = false;
     let mut matches = 0;
     egui::ScrollArea::vertical()
       .id_salt("file_list")
@@ -1074,28 +1103,40 @@ impl DxfCanvasApp {
               });
               ui.label(
                 RichText::new(format!(
-                  "{:.1} × {:.1} {}",
+                  "{:.1} × {:.1} {} · {:.0}%",
                   item.bounds.width() * item.units.factor(),
                   item.bounds.height() * item.units.factor(),
-                  item.units.label()
+                  item.units.label(),
+                  item.scale * 100.0
                 ))
                 .small()
                 .color(Palette::get(ui.ctx()).muted),
-              );
-              ui.label(
-                RichText::new(format!(
-                  "{} элементов · {} слоёв",
-                  item.primitives.len() + item.appearance.texts.len() + item.appearance.fills.len(),
-                  item.appearance.layers.len()
-                ))
-                .small()
-                .color(Palette::get(ui.ctx()).muted),
-              );
+              ).on_hover_text("Исходные габариты всей вкладки и ручной масштаб на холсте. Поворот и масштаб не меняют размеры.");
+              if let Some(space) = properties::space_picker(ui, item, index) {
+                space_change = Some((index, space));
+              }
               if item.unsupported_entities > 0 {
                 ui.colored_label(
                   Palette::get(ui.ctx()).warning,
                   format!("Не показано сущностей: {}", item.unsupported_entities),
                 );
+              }
+              if selected {
+                ui.horizontal(|ui| {
+                  if ui
+                    .selectable_label(self.workspace.properties_open, "Свойства")
+                    .on_hover_text("Поворот, замер области, длина реза, высоты и результат проверки")
+                    .clicked()
+                  {
+                    self.workspace.properties_open = !self.workspace.properties_open;
+                  }
+                  if let Some(units) = properties::unit_picker(ui, item, index) {
+                    unit_change = Some((index, units));
+                  }
+                });
+                if self.workspace.properties_open {
+                  measure = properties::show(ui, index, item, &self.measurements, &self.diagnostics);
+                }
               }
               ui.horizontal_wrapped(|ui| {
                 if self.isolation.is_some() {
@@ -1225,6 +1266,20 @@ impl DxfCanvasApp {
     if let Some(change) = visibility {
       self.change_files(change);
     }
+    if let Some((index, space)) = space_change {
+      match self.switch_space(index, space) {
+        Ok(()) => self.focus_item(index),
+        Err(error) => self.errors.push(error),
+      }
+    }
+    if let Some((index, units)) = unit_change {
+      self.confirm_units(index, units);
+    }
+    if measure {
+      self.finish_motion();
+      self.measurements.set_tool(Tool::Region);
+      self.interaction = None;
+    }
     if let Some((index, scale, slider)) = scale_change {
       self.begin_motion(index, history::Gesture::Slider);
       let item = &mut self.items[index];
@@ -1350,12 +1405,39 @@ impl DxfCanvasApp {
   }
 
   fn geometry_check_panel(&mut self, ui: &mut egui::Ui) {
+    ui.separator();
+    ui.heading("Проверка геометрии");
+    if crate::diagnostics_ui::show_check_options(
+      ui,
+      &mut self.diagnostics.options,
+      &self.items,
+      self.workspace.current_view,
+    ) && self.diagnostics.enabled
+    {
+      self.refresh_checks();
+    }
+    let available = match self.diagnostics.options.file {
+      Some(index) => self.items.get(index).is_some_and(DrawingItem::is_visible),
+      None => self.visible_file_indices().next().is_some(),
+    };
+    if !available {
+      ui.colored_label(
+        Palette::get(ui.ctx()).warning,
+        "Покажите файл и его слои или измените выбор файлов.",
+      );
+    }
     if !self.diagnostics.enabled {
-      ui.add_space(12.0);
-      ui.heading("Проверка геометрии");
-      ui.label("Разрывы, совпадения, пересечения и другие места, которые стоит проверить перед производством.");
       ui.add_space(8.0);
-      if icon_button(ui, Icon::Check, "Запустить проверку", true, true, false).clicked()
+      if icon_button(
+        ui,
+        Icon::Check,
+        "Запустить проверку",
+        true,
+        available,
+        false,
+      )
+      .on_hover_text("Проверить разрывы, совпадения, пересечения и высоты Z")
+      .clicked()
       {
         self.toggle_check();
       }
@@ -1366,12 +1448,20 @@ impl DxfCanvasApp {
       );
       return;
     }
+    if self.diagnostics.reports.is_empty() {
+      ui.small("Ожидание результатов проверки…");
+      return;
+    }
     show_legend(ui, &mut self.diagnostics);
     for (index, item) in self.items.iter().enumerate() {
       if !item.is_visible() {
         continue;
       }
-      ui.label(RichText::new(&item.name).strong());
+      ui.add(
+        egui::Label::new(RichText::new(format!("№{} · {}", index + 1, item.name)).strong())
+          .truncate(),
+      )
+      .on_hover_text(item.path.display().to_string());
       if let Some(report) = self.diagnostics.reports.get(index) {
         let selected = self
           .diagnostics
@@ -1470,6 +1560,7 @@ impl DxfCanvasApp {
   pub(super) fn workspace_dialog_open(&self) -> bool {
     self.workspace.help_open
       || self.workspace.clear_target.is_some()
+      || self.workspace.unit_prompt.is_some()
       || self.updates.open
       || self.project.modal()
   }
@@ -1516,6 +1607,7 @@ impl DxfCanvasApp {
   }
 
   pub(super) fn show_workspace_dialogs(&mut self, context: &egui::Context) {
+    self.show_unit_dialog(context);
     egui::Window::new("Управление и измерения").open(&mut self.workspace.help_open).collapsible(false).resizable(true).default_width(550.0).show(context, |ui| {
       if ui.button("Проверить обновления…").clicked() {
         self.updates.open = true;

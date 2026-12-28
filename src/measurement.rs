@@ -734,6 +734,15 @@ impl MeasurementState {
     ))
   }
 
+  // Карточка показывает уже вычисленную область даже до размещения подписи.
+  pub fn selected_region(&self) -> Option<&crate::region::RegionMeasurement> {
+    let selection = self.region_selection()?;
+    match &selection.targets[selection.active].hit {
+      Ok(RegionHit::Ready(region)) => Some(region),
+      _ => None,
+    }
+  }
+
   pub fn next_region_target(&mut self) {
     if let Some(Draft::Region(selection)) = &mut self.draft {
       selection.active = (selection.active + 1) % selection.targets.len();
