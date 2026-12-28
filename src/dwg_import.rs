@@ -40,7 +40,6 @@ pub fn load_cancellable(
     phase("Чтение DXF и подготовка чертежа…");
     return load_dxf(path).map_err(|error| error.to_string());
   }
-  phase("Преобразование DWG → DXF…");
   let mut header = [0_u8; 6];
   File::open(path)
     .and_then(|mut file| file.read_exact(&mut header))
@@ -87,6 +86,7 @@ pub fn load_cancellable(
   );
   #[cfg(windows)]
   let _job = WindowsJob::attach(&child.0)?;
+  phase("Преобразование DWG → DXF…");
   let started = Instant::now();
   let status = loop {
     // ChildGuard завершает только созданный здесь процесс и ждёт его выхода.
@@ -414,6 +414,37 @@ mod tests {
     fs::write(&input, b"broken").unwrap();
     assert!(load_drawing(&input, |_| {}).is_err());
     assert_eq!(fs::read(input).unwrap(), b"broken");
+  }
+
+  #[test]
+  #[cfg(all(windows, feature = "dwg"))]
+  fn loading_cancel_after_start_stops_only_own_converter_and_leaves_input_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let generator = directory.path().join("generator.exe");
+    fs::write(&generator, CONVERTER).unwrap();
+    let input = directory.path().join("искусственный.dwg");
+    assert!(
+      Command::new(generator)
+        .arg("--write-test-dwg")
+        .arg(&input)
+        .status()
+        .unwrap()
+        .success()
+    );
+    let before = fs::read(&input).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let result = load_cancellable(
+      &input,
+      |phase| {
+        if phase.starts_with("Преобразование DWG") {
+          cancelled.store(true, Ordering::Relaxed);
+        }
+      },
+      &cancelled,
+    );
+    assert_eq!(result.unwrap_err(), "Загрузка отменена.");
+    assert_eq!(fs::read(&input).unwrap(), before);
+    assert!(load_drawing(&input, |_| {}).is_ok());
   }
 
   #[test]
