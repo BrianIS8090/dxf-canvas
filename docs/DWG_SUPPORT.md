@@ -13,9 +13,11 @@ DWG добавляется той же кнопкой, перетаскиван�
 
 ## Движок и лицензии
 
-[ACadSharp 3.8.35](https://github.com/DomCR/ACadSharp) распространяется по [MIT](https://github.com/DomCR/ACadSharp/blob/master/LICENSE). Приложение остаётся на Rust; небольшой помощник написан на C# и заранее скомпилирован в машинный код с [NativeAOT](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/). Используются .NET SDK 10.0.302 и runtime/compiler 10.0.10. SDK в поставку не включается.
+[ACadSharp 3.8.35](https://github.com/DomCR/ACadSharp) распространяется по [MIT](https://github.com/DomCR/ACadSharp/blob/master/LICENSE). Приложение написано на Rust. Конвертер на C# заранее компилируется в машинный код с [NativeAOT](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/). Для сборки используются .NET SDK 10.0.405, среда выполнения и компилятор .NET 10.0.16. SDK в поставку не включается.
 
-Версии закреплены в `tools/dwg-converter/packages.lock.json`, исходники помощника доступны рядом. Уведомления ACadSharp, CSUtilities и .NET находятся в `docs/licenses`, встроены в меню версии и собраны в `THIRD-PARTY-LICENSES.txt` при упаковке. LibreDWG и коммерческие инструменты не используются.
+Версии и контрольные суммы пакетов NuGet закреплены в `tools/dwg-converter/packages.lock.json` для конвертера и `tools/dictionary-recovery-tests/packages.lock.json` для проверки словарей. При автоматической сборке NuGet сверяет пакеты с этими файлами. Если NuGet обнаруживает в зависимостях конвертера уязвимость высокой степени опасности (NU1903), сборка останавливается.
+
+Уведомления ACadSharp, CSUtilities и .NET находятся в `docs/licenses`, встроены в меню версии и собраны в `THIRD-PARTY-LICENSES.txt` при упаковке. LibreDWG и коммерческие инструменты не используются.
 
 ## Границы поддержки
 
