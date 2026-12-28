@@ -95,6 +95,134 @@ fn region_empty_bounds_do_not_occlude_a_square_in_either_order() {
   assert_empty_bounds(&plate, &corners);
 }
 
+fn broken_plate(gap: f64, separate_lines: bool, units: Units) -> DrawingItem {
+  shape("broken.dxf", |d| {
+    d.header.default_drawing_units = units;
+    let vertices = [(0., 0.), (100., 0.), (100., 100.), (0., 100.), (0., gap)];
+    if separate_lines {
+      for pair in vertices.windows(2) {
+        line(d, pair[0], pair[1], 0.0);
+      }
+    } else {
+      let mut path = dxf::entities::LwPolyline::default();
+      for (x, y) in vertices {
+        path.vertices.push(dxf::LwPolylineVertex {
+          x,
+          y,
+          ..Default::default()
+        });
+      }
+      d.add_entity(Entity::new(EntityType::LwPolyline(path)));
+    }
+  })
+}
+
+#[test]
+fn region_open_plate_never_chooses_the_other_file_automatically() {
+  let valid = shape("valid.dxf", |d| square(d, 0.0, 0.0, 80.0, 0.0));
+  for separate_lines in [false, true] {
+    for gap in [0.0101, 0.02, 0.096, 1.0] {
+      let broken = broken_plate(gap, separate_lines, Units::Millimeters);
+      for contour_only in [false, true] {
+        for (x, y) in [(6., 5.), (40., 40.), (79., 70.), (40., gap / 2.)] {
+          let mut app = app_with(vec![valid.clone(), broken.clone()], Some(1));
+          app.measurements.contour_only = contour_only;
+          click(&mut app, x, y);
+          assert_eq!(
+            app.measurements.region_target(),
+            Some((1, 2)),
+            "Линии {separate_lines}, зазор {gap}, режим {contour_only}, точка ({x}, {y})"
+          );
+          no_preview(&app);
+          assert!(
+            app
+              .measurements
+              .notice
+              .as_deref()
+              .is_some_and(|s| s.contains("Возможен разрыв"))
+          );
+          app.measurements.next_region_target();
+          click(&mut app, 150.0, 150.0);
+          near(result(&app).area, 6400.0);
+          assert_eq!(app.measurements.completed[0].item, 0);
+          assert_eq!(result(&app).contour_only, contour_only);
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn region_open_lines_and_disjoint_gaps_leave_empty_bounds_clickable() {
+  let plate = shape("square.dxf", |d| square(d, 10.0, 10.0, 80.0, 0.0));
+  let line_only = shape("line.dxf", |d| line(d, (0., 0.), (100., 100.), 0.0));
+  assert_empty_bounds(&plate, &line_only);
+  let bent = shape("bent.dxf", |d| {
+    line(d, (0., 100.), (0., 0.), 0.);
+    line(d, (0., 0.), (100., 0.), 0.);
+    line(d, (100., 0.), (100., 100.), 0.);
+  });
+  assert_empty_bounds(&plate, &bent);
+  let concave = shape("concave.dxf", |d| {
+    let vertices = [
+      (0., 0.),
+      (100., 0.),
+      (100., 20.),
+      (20., 20.),
+      (20., 100.),
+      (0., 100.),
+      (0., 0.02),
+    ];
+    for pair in vertices.windows(2) {
+      line(d, pair[0], pair[1], 0.);
+    }
+  });
+  assert_empty_bounds(&plate, &concave);
+  let separate = shape("separate.dxf", |d| {
+    for x in [0., 90.] {
+      line(d, (x, 0.), (x + 10., 0.), 0.);
+      line(d, (x + 10., 0.), (x + 10., 100.), 0.);
+      line(d, (x + 10., 100.), (x, 100.), 0.);
+      line(d, (x, 100.), (x, 0.02), 0.);
+    }
+  });
+  assert_empty_bounds(&plate, &separate);
+}
+
+#[test]
+fn region_gap_hit_detection_never_changes_the_physical_join_tolerance() {
+  for (units, gap, joined) in [
+    (Units::Millimeters, 0.0099, true),
+    (Units::Millimeters, 0.0101, false),
+    (Units::Inches, 0.00039, true),
+    (Units::Inches, 0.00040, false),
+  ] {
+    let mut broken = broken_plate(gap, false, units);
+    broken.scale = 0.25;
+    broken.rotation = crate::geometry::Rotation::new(0.25);
+    let p = broken.world_point(Point::new(6.0, 5.0));
+    for contour_only in [false, true] {
+      let mut app = app_with(vec![broken.clone()], Some(0));
+      app.measurements.contour_only = contour_only;
+      click(&mut app, p.x, p.y);
+      if joined {
+        click(&mut app, 150.0, 150.0);
+        near(result(&app).area, 10_000.0);
+        assert!(result(&app).approximate);
+      } else {
+        no_preview(&app);
+        assert!(
+          app
+            .measurements
+            .notice
+            .as_deref()
+            .is_some_and(|s| s.contains("Возможен разрыв"))
+        );
+      }
+    }
+  }
+}
+
 fn assert_empty_bounds(plate: &DrawingItem, corners: &DrawingItem) {
   for selected in [Some(0), Some(1), None] {
     for index in 0..2 {
@@ -104,6 +232,7 @@ fn assert_empty_bounds(plate: &DrawingItem, corners: &DrawingItem) {
         let mut app = app_with(items, selected);
         app.measurements.contour_only = contour_only;
         click(&mut app, 50.0, 50.0);
+        assert_eq!(app.measurements.region_target(), Some((index, 1)));
         click(&mut app, 150.0, 150.0);
         near(result(&app).area, 6400.0);
         near(result(&app).perimeter, 320.0);
@@ -608,6 +737,41 @@ fn press(app: &mut DxfCanvasApp, ctx: &egui::Context, button: Option<&str>) {
         },
       ],
     );
+  }
+}
+
+#[test]
+fn measurement_ui_open_plate_requires_other_file_button_in_both_modes() {
+  for contour_only in [false, true] {
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    let mut app = app_with(
+      vec![
+        broken_plate(0.02, false, Units::Millimeters),
+        shape("valid.dxf", |d| square(d, 0., 0., 80., 0.)),
+      ],
+      Some(0),
+    );
+    app.view_center = Point::new(40., 40.);
+    app.zoom = 4.;
+    if contour_only {
+      press(&mut app, &context, Some("Отдельный контур"));
+    }
+    press(&mut app, &context, None);
+    no_preview(&app);
+    assert_eq!(app.measurements.region_target(), Some((0, 2)));
+    let warning = frame(&mut app, &context, vec![]);
+    assert!(warning.shapes.iter().any(|shape| {
+      matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("Возможен разрыв"))
+    }));
+    press(&mut app, &context, Some("Другой файл"));
+    assert!(app.measurements.completed.is_empty());
+    assert!(app.measurements.notice.is_none());
+    assert_eq!(app.measurements.region_target(), Some((1, 2)));
+    press(&mut app, &context, None);
+    near(result(&app).area, 6400.);
+    assert_eq!(result(&app).contour_only, contour_only);
+    assert_eq!(app.measurements.completed[0].item, 1);
   }
 }
 
