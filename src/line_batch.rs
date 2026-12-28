@@ -1,7 +1,89 @@
+use crate::geometry::Point;
 use eframe::egui::{
   self,
   epaint::{Mesh, Shape, tessellator::Path},
 };
+
+/// За этим пределом округление экранных координат может превысить 0,02 пикселя.
+pub fn needs_clipping(p: egui::Pos2) -> bool {
+  !p.is_finite() || p.x.abs().max(p.y.abs()) > 262_144.0
+}
+
+/// Доли исходной длины в начале и конце видимого участка, в том числе для штриховки.
+pub fn clip_line(a: Point, b: Point, rect: egui::Rect) -> Option<(f64, f64)> {
+  let mut low = 0.0_f64;
+  let mut high = 1.0_f64;
+  for (a, b, min, max) in [
+    (a.x, b.x, rect.min.x as f64, rect.max.x as f64),
+    (a.y, b.y, rect.min.y as f64, rect.max.y as f64),
+  ] {
+    let delta = b - a;
+    if delta.abs() < 1.0e-12 {
+      if a < min || a > max {
+        return None;
+      }
+    } else {
+      let start = (min - a) / delta;
+      let end = (max - a) / delta;
+      low = low.max(start.min(end));
+      high = high.min(start.max(end));
+      if high < low {
+        return None;
+      }
+    }
+  }
+  Some((low, high))
+}
+
+fn visible_segment([a, b]: [Point; 2], clip: egui::Rect) -> Option<[egui::Pos2; 2]> {
+  let (start, end) = clip_line(a, b, clip)?;
+  let at = |t| Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t).to_pos2();
+  let segment = [at(start), at(end)];
+  segment.iter().all(|p| p.is_finite()).then_some(segment)
+}
+
+pub fn paint_segment(painter: &egui::Painter, points: [Point; 2], stroke: egui::Stroke) {
+  let mut screen = points.map(Point::to_pos2);
+  if screen.into_iter().any(needs_clipping) {
+    let Some(segment) = visible_segment(points, painter.clip_rect().expand(stroke.width + 1.0))
+    else {
+      return;
+    };
+    screen = segment;
+  }
+  painter.line_segment(screen, stroke);
+}
+
+/// У обычных контуров сохраняем соединения вершин. Дальние сегменты обрезаем
+/// до понижения точности и собираем в общую сетку без линий между разрывами.
+pub fn paint_path(
+  painter: &egui::Painter,
+  points: &[Point],
+  closed: bool,
+  project: &impl Fn(Point) -> Point,
+  stroke: egui::Stroke,
+) {
+  let close = points
+    .first()
+    .filter(|_| closed && points.first() != points.last());
+  let projected = points.iter().chain(close).copied().map(project);
+  let mut path = Vec::with_capacity(points.len() + usize::from(close.is_some()));
+  for p in projected.clone() {
+    let position = p.to_pos2();
+    if needs_clipping(position) {
+      let mut lines = LineBatch::new(painter);
+      lines.projected_path(projected, stroke);
+      lines.finish();
+      return;
+    }
+    if path.last() != Some(&position) {
+      path.push(position);
+    }
+  }
+  if path.len() >= 2 {
+    painter.add(Shape::line(path, stroke));
+  }
+}
 
 /// Объединяет соседние прямые; кривые и тексты сохраняют свой порядок отрисовки.
 pub struct LineBatch<'a> {
@@ -23,7 +105,37 @@ impl<'a> LineBatch<'a> {
     }
   }
 
+  pub fn projected_path(&mut self, mut points: impl Iterator<Item = Point>, stroke: egui::Stroke) {
+    if let Some(mut a) = points.next() {
+      for b in points {
+        self.projected_line([a, b], stroke);
+        a = b;
+      }
+    }
+  }
+
+  pub fn projected_line(&mut self, points: [Point; 2], stroke: egui::Stroke) {
+    // Дальние концы могут находиться в миллиардах пикселей от центра вида.
+    // Сначала обрезаем отрезок, иначе пропадает даже заметное смещение линии.
+    if let Some(screen) =
+      visible_segment(points, self.clip_rect().expand(stroke.width.max(2.0) + 1.0))
+    {
+      self.line(screen, stroke);
+    }
+  }
+
   pub fn line(&mut self, points: [egui::Pos2; 2], stroke: egui::Stroke) {
+    if !points.iter().all(|p| p.is_finite()) {
+      return;
+    }
+    if points[0] == points[1] {
+      self.push(Shape::circle_filled(
+        points[0],
+        stroke.width * 0.5,
+        stroke.color,
+      ));
+      return;
+    }
     self.path.clear();
     self.path.add_line_segment(points);
     self

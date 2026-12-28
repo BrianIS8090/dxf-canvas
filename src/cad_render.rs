@@ -1,6 +1,7 @@
 use crate::{
   cad_scene::{CadText, EntityStyle},
-  geometry::{Bounds, DrawingItem, MeasureCurve, Primitive, ViewTransform},
+  geometry::{Bounds, DrawingItem, MeasureCurve, Point, Primitive, ViewTransform},
+  line_batch::{clip_line, needs_clipping},
   theme::Palette,
 };
 use eframe::egui::{self, Color32, Rect, Stroke};
@@ -28,7 +29,7 @@ pub fn paint(painter: &egui::Painter, item: &DrawingItem, view: ViewTransform) {
   };
   let mut hatch_overview = false;
   let tolerance = 0.2
-    / (view.scale as f64 * item.scale * painter.ctx().pixels_per_point() as f64)
+    / (view.local_scale(item) * painter.ctx().pixels_per_point() as f64)
       .abs()
       .max(1.0e-12);
   let local_clip = Bounds::from_points([
@@ -192,7 +193,7 @@ fn paint_pattern_hatch(
     (fill.style.line_weight * 2.0).clamp(0.7, 2.5),
     palette.drawing_color(fill.style.color),
   );
-  let scale = (item.scale * view.scale as f64).abs();
+  let scale = view.local_scale(item).abs();
   let dpi = painter.ctx().pixels_per_point() as f64;
   let mut overview = false;
   let mut uncovered = 1.0;
@@ -307,23 +308,85 @@ fn paint_fill(
   fill: &crate::cad_scene::CadFill,
   color: Color32,
 ) {
-  if !item.appearance.visible(&fill.style)
-    || !painter
-      .clip_rect()
-      .intersects(screen_bounds(fill.bounds, item, view))
-  {
+  if !item.appearance.visible(&fill.style) {
     return;
   }
+  let clip = painter.clip_rect();
+  let bounds = screen_bounds(fill.bounds, item, view);
+  if !clip.intersects(bounds) {
+    return;
+  }
+  let project = |&p: &Point| view.world_to_screen_f64(item.world_point(p));
+  let vertex = |p: Point| egui::epaint::Vertex {
+    pos: p.to_pos2(),
+    uv: egui::epaint::WHITE_UV,
+    color,
+  };
   let mut mesh = egui::Mesh::default();
-  mesh
-    .vertices
-    .extend(fill.vertices.iter().map(|point| egui::epaint::Vertex {
-      pos: view.world_to_screen(item.world_point(*point)),
-      uv: egui::epaint::WHITE_UV,
-      color,
-    }));
-  mesh.indices.clone_from(&fill.indices);
-  painter.add(egui::Shape::mesh(mesh));
+  if !needs_clipping(bounds.min) && !needs_clipping(bounds.max) {
+    mesh
+      .vertices
+      .extend(fill.vertices.iter().map(project).map(vertex));
+    mesh.indices.clone_from(&fill.indices);
+  } else {
+    // Пересекаем отдельно каждый треугольник, сохраняя отверстия, порядок и прозрачность.
+    let points: Vec<_> = fill.vertices.iter().map(project).collect();
+    let mut polygon = Vec::with_capacity(8);
+    let mut buffer = Vec::with_capacity(8);
+    for triangle in fill.indices.chunks_exact(3) {
+      polygon.clear();
+      polygon.extend(triangle.iter().map(|&i| points[i as usize]));
+      clip_polygon(&mut polygon, &mut buffer, clip.expand(1.0));
+      if polygon.len() < 3 {
+        continue;
+      }
+      let base = mesh.vertices.len() as u32;
+      mesh.vertices.extend(polygon.iter().copied().map(vertex));
+      for i in 2..polygon.len() as u32 {
+        mesh.indices.extend([base, base + i - 1, base + i]);
+      }
+    }
+  }
+  if !mesh.is_empty() {
+    painter.add(egui::Shape::mesh(mesh));
+  }
+}
+
+/// Отсечение выпуклого многоугольника четырьмя полуплоскостями окна.
+fn clip_polygon(polygon: &mut Vec<Point>, buffer: &mut Vec<Point>, clip: Rect) {
+  for (vertical, limit, sign) in [
+    (true, clip.min.x, 1.0),
+    (true, clip.max.x, -1.0),
+    (false, clip.min.y, 1.0),
+    (false, clip.max.y, -1.0),
+  ] {
+    let Some(&last) = polygon.last() else {
+      return;
+    };
+    let limit = limit as f64;
+    let distance = |p: Point| ((if vertical { p.x } else { p.y }) - limit) * sign;
+    buffer.clear();
+    let mut a = last;
+    let mut da = distance(a);
+    for &b in polygon.iter() {
+      let db = distance(b);
+      if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+        let t = da / (da - db);
+        let hit = if vertical {
+          Point::new(limit, a.y + (b.y - a.y) * t)
+        } else {
+          Point::new(a.x + (b.x - a.x) * t, limit)
+        };
+        buffer.push(hit);
+      }
+      if db >= 0.0 {
+        buffer.push(b);
+      }
+      a = b;
+      da = db;
+    }
+    std::mem::swap(polygon, buffer);
+  }
 }
 
 struct GeometryPaint<'a> {
@@ -372,13 +435,12 @@ impl GeometryPaint<'_> {
       && points.len() == 2
       && style.pattern.is_empty()
     {
-      lines.line(
-        [
-          view.world_to_screen(item.world_point(points[0])),
-          view.world_to_screen(item.world_point(points[1])),
-        ],
-        stroke,
-      );
+      let screen = [points[0], points[1]].map(|p| view.world_to_screen_f64(item.world_point(p)));
+      if all_visible {
+        lines.line(screen.map(Point::to_pos2), stroke);
+      } else {
+        lines.projected_line(screen, stroke);
+      }
       return;
     }
     lines.flush();
@@ -402,7 +464,7 @@ impl GeometryPaint<'_> {
         {
           lines.push(egui::Shape::circle_stroke(
             view.world_to_screen(item.world_point(curve.center)),
-            (curve.radius * item.scale * view.scale as f64) as f32,
+            (curve.radius * view.local_scale(item)) as f32,
             stroke,
           ));
           return;
@@ -415,12 +477,27 @@ impl GeometryPaint<'_> {
         } else {
           points
         };
-        let mut screen: Vec<_> = displayed
+        let pattern: Vec<_> = style
+          .pattern
           .iter()
-          .map(|point| view.world_to_screen(item.world_point(*point)))
+          .map(|length| *length * view.local_scale(item))
           .collect();
-        if *closed && screen.len() > 2 {
-          screen.push(screen[0]);
+        let close = (*closed && displayed.len() > 2).then(|| &displayed[0]);
+        let projected = displayed
+          .iter()
+          .chain(close)
+          .map(|&p| view.world_to_screen_f64(item.world_point(p)));
+        if pattern.len() >= 2 && pattern.iter().map(|n| n.abs()).sum::<f64>() >= 5.0 {
+          let screen: Vec<_> = projected.collect();
+          dashed(lines, &screen, stroke, &pattern);
+          return;
+        }
+        let mut screen: Vec<_> = projected.clone().map(Point::to_pos2).collect();
+        // При большом увеличении концы длинного пути могут уйти далеко за экран.
+        // Сохраняем обычные соединения пути, пока ошибка округления меньше 0,02 пикселя.
+        if !all_visible && screen.iter().copied().any(needs_clipping) {
+          lines.projected_path(projected, stroke);
+          return;
         }
         // После перевода f64 в экранные f32 соседние вершины могут совпасть.
         // Три совпадения вызывают деление на ноль в соединениях пути epaint.
@@ -433,16 +510,7 @@ impl GeometryPaint<'_> {
           ));
           return;
         }
-        let pattern: Vec<_> = style
-          .pattern
-          .iter()
-          .map(|length| (*length * item.scale * view.scale as f64) as f32)
-          .collect();
-        if pattern.len() < 2 || pattern.iter().map(|n| n.abs()).sum::<f32>() < 5.0 {
-          lines.push(egui::Shape::line(screen, stroke));
-        } else {
-          dashed(lines, &screen, stroke, &pattern);
-        }
+        lines.push(egui::Shape::line(screen, stroke));
       }
     }
   }
@@ -450,22 +518,19 @@ impl GeometryPaint<'_> {
 
 fn dashed(
   lines: &mut crate::line_batch::LineBatch<'_>,
-  points: &[egui::Pos2],
+  points: &[Point],
   stroke: Stroke,
-  pattern: &[f32],
+  pattern: &[f64],
 ) {
-  let lengths: Vec<_> = pattern
-    .iter()
-    .map(|value| (value.abs() as f64).max(0.8))
-    .collect();
+  let lengths: Vec<_> = pattern.iter().map(|value| value.abs().max(0.8)).collect();
   let period: f64 = lengths.iter().sum();
   if !period.is_finite() || period <= 0.0 {
     return;
   }
   let mut travelled = 0.0_f64;
   for pair in points.windows(2) {
-    let dx = pair[1].x as f64 - pair[0].x as f64;
-    let dy = pair[1].y as f64 - pair[0].y as f64;
+    let dx = pair[1].x - pair[0].x;
+    let dy = pair[1].y - pair[0].y;
     let length = dx.hypot(dy);
     if length < 1.0e-6 {
       continue;
@@ -495,12 +560,12 @@ fn dashed(
         lines.push(egui::Shape::line_segment(
           [
             egui::pos2(
-              (pair[0].x as f64 + dx * (along / length)) as f32,
-              (pair[0].y as f64 + dy * (along / length)) as f32,
+              (pair[0].x + dx * (along / length)) as f32,
+              (pair[0].y + dy * (along / length)) as f32,
             ),
             egui::pos2(
-              (pair[0].x as f64 + dx * (end / length)) as f32,
-              (pair[0].y as f64 + dy * (end / length)) as f32,
+              (pair[0].x + dx * (end / length)) as f32,
+              (pair[0].y + dy * (end / length)) as f32,
             ),
           ],
           stroke,
@@ -516,34 +581,9 @@ fn dashed(
   }
 }
 
-fn clip_line(a: egui::Pos2, b: egui::Pos2, rect: Rect) -> Option<(f64, f64)> {
-  let mut low = 0.0_f64;
-  let mut high = 1.0_f64;
-  for (a, b, min, max) in [
-    (a.x, b.x, rect.min.x, rect.max.x),
-    (a.y, b.y, rect.min.y, rect.max.y),
-  ] {
-    let delta = b as f64 - a as f64;
-    if delta.abs() < 1.0e-12 {
-      if a < min || a > max {
-        return None;
-      }
-    } else {
-      let start = (min as f64 - a as f64) / delta;
-      let end = (max as f64 - a as f64) / delta;
-      low = low.max(start.min(end));
-      high = high.min(start.max(end));
-      if high < low {
-        return None;
-      }
-    }
-  }
-  Some((low, high))
-}
-
 fn paint_text(painter: &egui::Painter, item: &DrawingItem, view: ViewTransform, text: &CadText) {
   let palette = Palette::get(painter.ctx());
-  let scale = item.scale * view.scale as f64;
+  let scale = view.local_scale(item);
   let pixel_height = text.height * text.y_axis.x.hypot(text.y_axis.y) * scale;
   if pixel_height < 0.55 {
     return;
@@ -793,12 +833,15 @@ mod tests {
   #[test]
   fn dense_hatch_switches_between_bounded_overview_and_exact_detail() {
     let mut item = dense_hatch_item();
-    for (scale, hidden, expected_overview) in [
-      (0.0001, false, true),
-      (10.0, false, false),
-      (1e-30, false, true),
-      (10.0, true, false),
+    for (code, scale, hidden, expected_overview) in [
+      (4, 0.0001, false, true),
+      (4, 10.0, false, false),
+      (4, 1e-30, false, true),
+      (4, 10.0, true, false),
+      (4, 0.5, false, true),
+      (1, 0.5, false, false),
     ] {
+      item.units = crate::geometry::LengthUnit::from_dxf_code(code);
       item.appearance.layers[0].visible = !hidden;
       let context = egui::Context::default();
       let mut overview = false;
@@ -815,10 +858,7 @@ mod tests {
         overview = paint_pattern_hatch(
           &painter,
           &item,
-          ViewTransform {
-            scale,
-            origin: egui::pos2(250.0, 250.0),
-          },
+          ViewTransform::new(scale, egui::pos2(250.0, 250.0)),
           &item.appearance.pattern_hatches[0],
           &mut lines,
           &mut budget,
@@ -909,10 +949,7 @@ mod tests {
         paint(
           &painter,
           &item,
-          ViewTransform {
-            scale,
-            origin: egui::pos2(250.0, 250.0),
-          },
+          ViewTransform::new(scale, egui::pos2(250.0, 250.0)),
         );
       });
       output.textures_delta.clear();
@@ -973,10 +1010,7 @@ mod tests {
       paint_text(
         ui.painter(),
         &item,
-        ViewTransform {
-          scale: 10.0,
-          origin: egui::pos2(200.0, 200.0),
-        },
+        ViewTransform::new(10.0, egui::pos2(200.0, 200.0)),
         &item.appearance.texts[0],
       );
     });
@@ -989,6 +1023,90 @@ mod tests {
         _ => None,
       })
       .unwrap()
+  }
+
+  #[test]
+  fn geometry_clipped_fill_preserves_hole_and_visible_area() {
+    let item = dense_hatch_item();
+    let fill = &item.appearance.pattern_hatches[0].overview;
+    let context = egui::Context::default();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
+    let mut output = context.run_ui(Default::default(), |ui| {
+      paint_fill(
+        &ui.painter().with_clip_rect(rect),
+        &item,
+        ViewTransform::new(10.0, rect.center()),
+        fill,
+        Color32::BLUE,
+      );
+    });
+    output.textures_delta.clear();
+    let mut area = 0.0;
+    for shape in output.shapes {
+      if let egui::Shape::Mesh(mesh) = shape.shape {
+        for face in mesh.indices.chunks_exact(3) {
+          let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[face[i] as usize].pos);
+          for p in [a, b, c] {
+            assert!(rect.expand(1.0).contains(p));
+          }
+          let cross = |a: egui::Vec2, b: egui::Vec2| (a.x * b.y - a.y * b.x) as f64;
+          area += cross(b - a, c - a).abs() * 0.5;
+          let signs = [(a, b), (b, c), (c, a)].map(|(p, q)| cross(q - p, rect.center() - p));
+          assert!(!(signs.iter().all(|&s| s > 0.0) || signs.iter().all(|&s| s < 0.0)));
+        }
+      }
+    }
+    // Окно с запасом в один пиксель по периметру и вырез 200 × 200.
+    assert!(
+      (area - (502.0 * 502.0 - 200.0 * 200.0)).abs() < 0.1,
+      "{area}"
+    );
+  }
+
+  #[test]
+  fn geometry_long_lines_keep_submillimeter_offset_across_view() {
+    let mut item =
+      crate::dxf_import::load_dxf(std::path::Path::new("examples/advanced_demo.dxf")).unwrap();
+    let points = vec![
+      Point::new(-1_000_000.0, -1_000_000.02),
+      Point::new(1_000_000.0, 999_999.98),
+    ];
+    item.bounds = Bounds::from_points(points.iter().copied()).unwrap();
+    item.appearance = Default::default();
+    item.units = crate::geometry::LengthUnit::from_dxf_code(4);
+    item.primitives = vec![Primitive::Path {
+      points,
+      closed: false,
+      curves: vec![],
+    }];
+    let context = egui::Context::default();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 500.0));
+    for pattern in [vec![], vec![0.05, -0.05]] {
+      item.appearance.styles = vec![EntityStyle {
+        pattern: pattern.into(),
+        ..Default::default()
+      }];
+      let mut output = context.run_ui(Default::default(), |ui| {
+        paint(
+          &ui.painter().with_clip_rect(rect),
+          &item,
+          ViewTransform::new(1000.0, rect.center()),
+        );
+      });
+      output.textures_delta.clear();
+      let meshes = context.tessellate(output.shapes, output.pixels_per_point);
+      let mut count = 0;
+      for mesh in meshes {
+        if let egui::epaint::Primitive::Mesh(mesh) = mesh.primitive {
+          for vertex in mesh.vertices {
+            count += 1;
+            let p = vertex.pos;
+            assert!((p.x + p.y - 520.0).abs() < 2.0, "{p:?}");
+          }
+        }
+      }
+      assert!(count > 0);
+    }
   }
 
   #[test]
@@ -1021,10 +1139,7 @@ mod tests {
         paint(
           ui.painter(),
           &item,
-          ViewTransform {
-            scale: 1.0,
-            origin: egui::pos2(100.0, 100.0),
-          },
+          ViewTransform::new(1.0, egui::pos2(100.0, 100.0)),
         )
       });
       output.textures_delta.clear();
@@ -1070,15 +1185,9 @@ mod tests {
     crate::cad_text::fonts::install(&mut fonts);
     context.set_fonts(fonts);
     let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0));
-    let center = item.bounds.center();
-    let scale = (1180.0 / item.bounds.width()).min(720.0 / item.bounds.height()) as f32;
-    let view = ViewTransform {
-      scale,
-      origin: egui::pos2(
-        640.0 - center.x as f32 * scale,
-        410.0 + center.y as f32 * scale,
-      ),
-    };
+    let bounds = item.placed_bounds();
+    let scale = (1180.0 / bounds.width()).min(720.0 / bounds.height()) as f32;
+    let view = ViewTransform::centered(scale, rect.center(), bounds.center());
     let mut output = context.run_ui(
       egui::RawInput {
         screen_rect: Some(rect),
@@ -1118,10 +1227,7 @@ mod tests {
       paint(
         ui.painter(),
         &item,
-        ViewTransform {
-          scale: 10.0,
-          origin: egui::pos2(100.0, 200.0),
-        },
+        ViewTransform::new(10.0, egui::pos2(100.0, 200.0)),
       )
     });
     output.textures_delta.clear();
@@ -1183,10 +1289,7 @@ mod tests {
       paint(
         ui.painter(),
         &item,
-        ViewTransform {
-          scale: 1.0,
-          origin: egui::pos2(50.0, 150.0),
-        },
+        ViewTransform::new(1.0, egui::pos2(50.0, 150.0)),
       )
     });
     output.textures_delta.clear();
@@ -1222,10 +1325,7 @@ mod tests {
         paint(
           ui.painter(),
           &item,
-          ViewTransform {
-            scale: 10.0,
-            origin: egui::pos2(100.0, 200.0),
-          },
+          ViewTransform::new(10.0, egui::pos2(100.0, 200.0)),
         )
       });
       output.textures_delta.clear();
@@ -1294,10 +1394,7 @@ mod tests {
         paint(
           ui.painter(),
           &item,
-          ViewTransform {
-            scale: 10.0,
-            origin: egui::pos2(100.0, 200.0),
-          },
+          ViewTransform::new(10.0, egui::pos2(100.0, 200.0)),
         );
       });
       output.textures_delta.clear();
@@ -1391,10 +1488,7 @@ mod tests {
         paint_text(
           ui.painter(),
           &item,
-          ViewTransform {
-            scale: 10.0,
-            origin: egui::pos2(200.0, 200.0),
-          },
+          ViewTransform::new(10.0, egui::pos2(200.0, 200.0)),
           &item.appearance.texts[0],
         );
       });
@@ -1416,10 +1510,7 @@ mod tests {
     let mut item =
       crate::dxf_import::load_dxf(std::path::Path::new("examples/advanced_demo.dxf")).unwrap();
     item.rotation = crate::geometry::Rotation::new(std::f64::consts::FRAC_PI_4);
-    let view = ViewTransform {
-      scale: 1.0,
-      origin: egui::pos2(200.0, 200.0),
-    };
+    let view = ViewTransform::new(1.0, egui::pos2(200.0, 200.0));
     let bounds = Bounds {
       min: Point::new(0.0, 0.0),
       max: Point::new(100.0, 100.0),
@@ -1436,7 +1527,7 @@ mod tests {
     }
   }
 
-  fn dashed(painter: &egui::Painter, points: &[egui::Pos2], stroke: Stroke, pattern: &[f32]) {
+  fn dashed(painter: &egui::Painter, points: &[Point], stroke: Stroke, pattern: &[f64]) {
     let mut lines = crate::line_batch::LineBatch::new(painter);
     super::dashed(&mut lines, points, stroke, pattern);
     lines.finish();
@@ -1448,7 +1539,7 @@ mod tests {
     let mut output = context.run_ui(Default::default(), |ui| {
       dashed(
         ui.painter(),
-        &[egui::pos2(0.0, 0.0), egui::pos2(5000.0, 0.0)],
+        &[Point::new(0.0, 0.0), Point::new(5000.0, 0.0)],
         Stroke::new(0.7, Color32::BLACK),
         &[3.7139, -1.2817],
       );
@@ -1481,7 +1572,7 @@ mod tests {
       ));
       dashed(
         &painter,
-        &[egui::pos2(-1_000_000.0, 0.0), egui::pos2(1_000_000.0, 0.0)],
+        &[Point::new(-1_000_000.0, 0.0), Point::new(1_000_000.0, 0.0)],
         Stroke::new(0.7, Color32::BLACK),
         &[3.0, -3.0],
       );
@@ -1542,10 +1633,7 @@ mod tests {
         paint(
           ui.painter(),
           &item,
-          ViewTransform {
-            scale: 1.0,
-            origin: egui::pos2(20.0, 200.0),
-          },
+          ViewTransform::new(1.0, egui::pos2(20.0, 200.0)),
         );
       },
     );

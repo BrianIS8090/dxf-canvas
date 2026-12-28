@@ -149,7 +149,10 @@ pub fn extract_spaces(drawing: &Drawing, raw: &RawDxf) -> Vec<(String, SpaceCont
     let key = name_key(&block.name);
     let contents = sources(raw, &key, block.entities.iter().collect());
     if let Some(index) = spaces.block(&key) {
-      roots.entry(index).or_default().extend(contents);
+      for ordered in contents {
+        let space = spaces.entity(ordered.entry, false, Some(index));
+        roots.entry(space).or_default().push(ordered);
+      }
     } else {
       // Внутренние объекты обычного блока принадлежат пространству его вставки.
       blocks.insert(
@@ -164,7 +167,7 @@ pub fn extract_spaces(drawing: &Drawing, raw: &RawDxf) -> Vec<(String, SpaceCont
   for ordered in sources(raw, "", drawing.entities().collect()) {
     let paper =
       matches!(ordered.source, Source::Entity(entity, _) if entity.common.is_in_paper_space);
-    let index = spaces.entity(ordered.entry, paper);
+    let index = spaces.entity(ordered.entry, paper, None);
     roots.entry(index).or_default().push(ordered);
   }
   let mut layers = HashMap::new();
@@ -200,6 +203,11 @@ pub fn extract_spaces(drawing: &Drawing, raw: &RawDxf) -> Vec<(String, SpaceCont
     }
     // Состав исходного файла учитывает и определения блоков, а потери — только их вставки.
     builder.appearance.source_counts = raw.counts.clone();
+    if let Some(count) = spaces.conflicts.get(&index) {
+      builder.appearance.warnings.push(format!(
+        "Обнаружены противоречия в группах 330, 67 или 410 у {count} объектов. Пространство определено по блоку-владельцу. Проверьте вкладку «{name}»."
+      ));
+    }
     if raw.binary {
       builder.appearance.warnings.push("Бинарный DXF. Дополнительные объекты HATCH и ARC_DIMENSION и часть свойств слоёв не прочитаны. Для полного отображения сохраните ASCII DXF.".to_owned());
     }

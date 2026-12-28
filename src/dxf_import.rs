@@ -1019,6 +1019,103 @@ mod tests {
   }
 
   #[test]
+  fn localized_model_owner_keeps_geometry_and_unknown_entities_without_layout_objects() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n1\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nENDTAB\n0\nENDSEC\n",
+    );
+    let square = SQUARE.replace("90\n4\n", "330\nA\n90\n4\n");
+    for title in ["Модель", "Model", "Modell"] {
+      let model = format!("330\nA\n67\n0\n410\n{title}\n");
+      let entities = format!("{square}0\nCIRCLE\n{model}{HOLE}0\nMULTILEADER\n{model}");
+      let item = sample(definitions, &entities, "").unwrap();
+      assert_eq!(item.primitives.len(), 2, "{title}");
+      assert_eq!(item.unsupported_entities, 1);
+      assert_eq!(item.appearance.spaces.items.len(), 1);
+      assert!(
+        item
+          .appearance
+          .warnings
+          .iter()
+          .any(|w| w.contains("MULTILEADER"))
+      );
+      assert!(crate::region::measure_region(&item, Point::new(15.0, 25.0)).is_err());
+      let entities = format!("{square}0\nCIRCLE\n{model}{HOLE}");
+      check_square(&sample(definitions, &entities, "").unwrap(), 10.0);
+    }
+  }
+
+  #[test]
+  fn localized_model_owner_does_not_mask_a_real_sheet_or_redirect_a_nested_block() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n3\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\nB\n2\n*Paper_Space\n",
+      "0\nBLOCK_RECORD\n5\nC\n2\nPART\n0\nENDTAB\n0\nENDSEC\n",
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPART\n330\nC\n70\n0\n10\n0\n20\n0\n",
+      "0\nCIRCLE\n330\nC\n67\n0\n410\nМодель\n10\n50\n20\n50\n40\n10\n0\nENDBLK\n0\nENDSEC\n",
+    );
+    let entities = format!(
+      "{SQUARE}0\nINSERT\n330\nA\n67\n0\n410\nМодель\n2\npart\n0\nINSERT\n330\nB\n67\n1\n410\nФасад\n2\nPART\n10\n100\n0\nVIEWPORT\n330\nB\n"
+    );
+    let mut item = sample(definitions, &entities, "").unwrap();
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    assert_eq!(item.appearance.spaces.items[1].name, "Фасад");
+    assert!(item.appearance.warnings.is_empty());
+    check_square(&item, 10.0);
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.primitives.len(), 1);
+    assert_eq!(item.bounds.center().x, 150.0);
+    assert_eq!(item.unsupported_entities, 1);
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("VIEWPORT"))
+    );
+  }
+
+  #[test]
+  fn localized_model_owner_uses_the_container_when_space_objects_are_in_blocks() {
+    let definitions = format!(
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*Model_Space\n330\nA\n70\n0\n10\n0\n20\n0\n{SQUARE}0\nCIRCLE\n330\nA\n67\n0\n410\nМодель\n{HOLE}0\nENDBLK\n0\nBLOCK\n2\n*Paper_Space0\n330\nB\n70\n0\n10\n0\n20\n0\n0\nMULTILEADER\n330\nB\n67\n1\n410\nВид\n0\nENDBLK\n0\nENDSEC\n"
+    );
+    let item = sample(&definitions, "", "").unwrap();
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    assert_eq!(item.appearance.spaces.items[1].name, "Вид");
+    assert_eq!(item.appearance.spaces.items[1].unsupported_entities, 1);
+    assert!(item.appearance.warnings.is_empty());
+    check_square(&item, 10.0);
+  }
+
+  #[test]
+  fn localized_model_owner_warns_when_group_410_names_an_existing_sheet() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n2\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\nB\n2\n*Paper_Space\n",
+      "0\nENDTAB\n0\nENDSEC\n",
+    );
+    let entities = format!(
+      "{SQUARE}0\nCIRCLE\n330\nA\n67\n0\n410\nФасад\n{HOLE}0\nMULTILEADER\n330\nA\n67\n0\n410\nФасад\n0\nLINE\n330\nB\n67\n1\n410\nФасад\n10\n1\n20\n1\n11\n2\n21\n2\n"
+    );
+    let mut item = sample(definitions, &entities, "").unwrap();
+    assert_eq!(item.primitives.len(), 2);
+    assert_eq!(item.unsupported_entities, 1);
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("MULTILEADER"))
+    );
+    assert!(item.appearance.warnings.iter().any(|w| w.contains("410")));
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.primitives.len(), 1);
+    assert_eq!(item.unsupported_entities, 0);
+    assert!(item.appearance.warnings.is_empty());
+  }
+
+  #[test]
   fn shared_owner_reuses_the_layout_name_even_if_the_first_record_has_no_title() {
     let definitions = concat!(
       "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n1\n",
@@ -1120,7 +1217,7 @@ mod tests {
   fn paper_only_drawing_chooses_first_renderable_text_or_hatch() {
     use crate::cad_scene::select_space;
     let entities = format!(
-      "0\nVIEWPORT\n410\nПустой\n0\nHATCH\n410\nЗаливка\n{FILL}0\nMTEXT\n410\nТекст\n40\n2\n1\nПлан\n"
+      "0\nVIEWPORT\n410\nПустой\n0\nHATCH\n410\nЗаливка\n{FILL}0\nMTEXT\n67\n1\n410\nТекст\n40\n2\n1\nПлан\n"
     );
     let mut item = sample("", &entities, "").unwrap();
     assert_eq!(item.appearance.spaces.active, 2);
