@@ -5,7 +5,7 @@ use std::{
 
 use dxf::{
   Point as Point3, Vector,
-  entities::{Entity, EntityType, Insert},
+  entities::{Ellipse, Entity, EntityType, Insert},
 };
 
 use crate::{
@@ -54,7 +54,7 @@ pub struct ElevationObject {
   pub primitives: Range<usize>,
 }
 
-// Отдельное преобразование сохраняет исходную высоту, не меняя плоскую отрисовку.
+// До последнего уровня вложенности сохраняем все три координаты.
 #[derive(Clone, Copy, Debug)]
 pub struct Transform3([[f64; 4]; 3]);
 
@@ -89,6 +89,34 @@ impl Transform3 {
       self.0[0][0] * p.x + self.0[0][1] * p.y + self.0[0][2] * p.z + self.0[0][3],
       self.0[1][0] * p.x + self.0[1][1] * p.y + self.0[1][2] * p.z + self.0[1][3],
     )
+  }
+
+  pub fn vector_xy(self, v: &Vector) -> Point {
+    Point::new(
+      self.0[0][0] * v.x + self.0[0][1] * v.y + self.0[0][2] * v.z,
+      self.0[1][0] * v.x + self.0[1][1] * v.y + self.0[1][2] * v.z,
+    )
+  }
+
+  pub fn plane(self, elevation: f64) -> crate::dxf_import::Transform2 {
+    let [x, y, z] = self.0;
+    let horizontal =
+      (0..2).all(|axis| z[axis].abs() <= 64.0 * f64::EPSILON * x[axis].abs().max(y[axis].abs()));
+    crate::dxf_import::Transform2::from_axes(
+      Point::new(x[0], y[0]),
+      Point::new(x[1], y[1]),
+      Point::new(x[2] * elevation + x[3], y[2] * elevation + y[3]),
+      horizontal,
+    )
+  }
+
+  pub fn in_ocs(self, normal: &Vector) -> Self {
+    // Большинство файлов уже в плоскости XY. Не перемножаем матрицы для оси +Z.
+    if normal.x == 0.0 && normal.y == 0.0 && normal.z == 1.0 {
+      self
+    } else {
+      self.then(Self::ocs(normal))
+    }
   }
 
   fn vector_z(self, p: &Vector) -> f64 {
@@ -145,9 +173,30 @@ impl Transform3 {
   }
 }
 
-fn sweep(start: f64, end: f64) -> f64 {
-  let result = (end - start).rem_euclid(TAU);
-  if result.abs() < 1e-12 { TAU } else { result }
+pub fn ellipse_minor_axis(ellipse: &Ellipse) -> Option<Vector> {
+  // Обе полуоси ELLIPSE заданы в системе модели блока. Малую строим до проекции.
+  let n = &ellipse.normal;
+  let a = &ellipse.major_axis;
+  let length = n.x.hypot(n.y).hypot(n.z);
+  if !length.is_finite() || length < 1e-12 {
+    return None;
+  }
+  let k = ellipse.minor_axis_ratio / length;
+  Some(Vector::new(
+    (n.y * a.z - n.z * a.y) * k,
+    (n.z * a.x - n.x * a.z) * k,
+    (n.x * a.y - n.y * a.x) * k,
+  ))
+}
+
+pub fn positive_sweep(start: f64, end: f64) -> f64 {
+  let delta = end - start;
+  if delta > 0.0 {
+    // При записи DXF 2π округляется в том числе вверх до 6,283185307180.
+    return delta.min(TAU);
+  }
+  let result = delta.rem_euclid(TAU);
+  if result == 0.0 { TAU } else { result }
 }
 
 fn harmonic(center: f64, a: f64, b: f64, start: f64, sweep: f64) -> Option<ZRange> {
@@ -217,7 +266,7 @@ pub fn entity_range(entity: &Entity, transform: Transform3) -> Option<ZRange> {
     EntityType::Line(line) => points(&[&line.p1, &line.p2], transform),
     EntityType::ModelPoint(point) => points(&[&point.location], transform),
     EntityType::Circle(circle) => round_z(
-      transform.then(Transform3::ocs(&circle.normal)),
+      transform.in_ocs(&circle.normal),
       RoundCurve {
         center: Point::new(circle.center.x, circle.center.y),
         radius: circle.radius,
@@ -228,12 +277,12 @@ pub fn entity_range(entity: &Entity, transform: Transform3) -> Option<ZRange> {
       circle.center.z,
     ),
     EntityType::Arc(arc) => round_z(
-      transform.then(Transform3::ocs(&arc.normal)),
+      transform.in_ocs(&arc.normal),
       RoundCurve {
         center: Point::new(arc.center.x, arc.center.y),
         radius: arc.radius,
         start: arc.start_angle.to_radians(),
-        sweep: sweep(arc.start_angle.to_radians(), arc.end_angle.to_radians()),
+        sweep: positive_sweep(arc.start_angle.to_radians(), arc.end_angle.to_radians()),
         approximate: false,
       },
       arc.center.z,
@@ -246,7 +295,7 @@ pub fn entity_range(entity: &Entity, transform: Transform3) -> Option<ZRange> {
         .collect::<Vec<_>>(),
       poly.is_closed(),
       entity.common.elevation,
-      transform.then(Transform3::ocs(&poly.extrusion_direction)),
+      transform.in_ocs(&poly.extrusion_direction),
     ),
     EntityType::Polyline(poly) => {
       if poly.flags & (8 | 16 | 64) != 0 {
@@ -264,26 +313,18 @@ pub fn entity_range(entity: &Entity, transform: Transform3) -> Option<ZRange> {
             .collect::<Vec<_>>(),
           poly.is_closed(),
           poly.location.z,
-          transform.then(Transform3::ocs(&poly.normal)),
+          transform.in_ocs(&poly.normal),
         )
       }
     }
     EntityType::Ellipse(ellipse) => {
-      let n = &ellipse.normal;
-      let a = &ellipse.major_axis;
-      let length = n.x.hypot(n.y).hypot(n.z);
-      let k = ellipse.minor_axis_ratio / length;
-      let b = Vector::new(
-        (n.y * a.z - n.z * a.y) * k,
-        (n.z * a.x - n.x * a.z) * k,
-        (n.x * a.y - n.y * a.x) * k,
-      );
+      let b = ellipse_minor_axis(ellipse)?;
       harmonic(
         transform.z(&ellipse.center),
-        transform.vector_z(a),
+        transform.vector_z(&ellipse.major_axis),
         transform.vector_z(&b),
         ellipse.start_parameter,
-        sweep(ellipse.start_parameter, ellipse.end_parameter),
+        positive_sweep(ellipse.start_parameter, ellipse.end_parameter),
       )
     }
     EntityType::Spline(spline) => {
@@ -320,7 +361,7 @@ pub fn entity_range(entity: &Entity, transform: Transform3) -> Option<ZRange> {
         &solid.third_corner,
         &solid.fourth_corner,
       ],
-      transform.then(Transform3::ocs(&solid.extrusion_direction)),
+      transform.in_ocs(&solid.extrusion_direction),
     ),
     EntityType::Trace(trace) => points(
       &[
@@ -329,7 +370,7 @@ pub fn entity_range(entity: &Entity, transform: Transform3) -> Option<ZRange> {
         &trace.third_corner,
         &trace.fourth_corner,
       ],
-      transform.then(Transform3::ocs(&trace.extrusion_direction)),
+      transform.in_ocs(&trace.extrusion_direction),
     ),
     // Для надписей проверяется точка размещения, а не условный объём шрифта.
     EntityType::Text(text) => {
@@ -340,17 +381,13 @@ pub fn entity_range(entity: &Entity, transform: Transform3) -> Option<ZRange> {
       } else {
         &text.location
       };
-      points(&[location], transform.then(Transform3::ocs(&text.normal)))
+      points(&[location], transform.in_ocs(&text.normal))
     }
     EntityType::MText(text) => points(&[&text.insertion_point], transform),
-    EntityType::Attribute(text) => points(
-      &[&text.location],
-      transform.then(Transform3::ocs(&text.normal)),
-    ),
-    EntityType::AttributeDefinition(text) => points(
-      &[&text.location],
-      transform.then(Transform3::ocs(&text.normal)),
-    ),
+    EntityType::Attribute(text) => points(&[&text.location], transform.in_ocs(&text.normal)),
+    EntityType::AttributeDefinition(text) => {
+      points(&[&text.location], transform.in_ocs(&text.normal))
+    }
     EntityType::Leader(leader) => ZRange::values(leader.vertices.iter().map(|p| transform.z(p))),
     _ => None,
   }

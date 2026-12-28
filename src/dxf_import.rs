@@ -6,12 +6,12 @@ use dxf::{
 };
 use thiserror::Error;
 
+use crate::elevation::{Transform3, ellipse_minor_axis, positive_sweep};
 use crate::geometry::{
   Bounds, DrawingItem, LengthUnit, MeasureCurve, Point, Primitive, RoundCurve,
 };
 
 const CURVE_SEGMENTS: usize = 72;
-const MAX_RECURSION_DEPTH: usize = 12;
 
 #[derive(Debug, Error)]
 pub enum ImportError {
@@ -19,8 +19,8 @@ pub enum ImportError {
   Supplemental(#[from] std::io::Error),
   #[error("не удалось прочитать DXF: {0}")]
   Read(#[from] dxf::DxfError),
-  #[error("в файле нет поддерживаемой двумерной геометрии")]
-  NoGeometry,
+  #[error("В файле нет поддерживаемой двумерной геометрии. {0}")]
+  NoGeometry(String),
   #[error("не удалось определить имя файла")]
   MissingFileName,
 }
@@ -33,6 +33,7 @@ pub(crate) struct Transform2 {
   d: f64,
   tx: f64,
   ty: f64,
+  horizontal: bool,
 }
 
 impl Transform2 {
@@ -43,6 +44,7 @@ impl Transform2 {
     d: 1.0,
     tx: 0.0,
     ty: 0.0,
+    horizontal: true,
   };
 
   pub(crate) fn apply(self, point: Point) -> Point {
@@ -71,6 +73,7 @@ impl Transform2 {
       d: self.a / determinant,
       tx: (self.c * self.ty - self.d * self.tx) / determinant,
       ty: (self.b * self.tx - self.a * self.ty) / determinant,
+      horizontal: self.horizontal,
     };
     [result.a, result.b, result.c, result.d, result.tx, result.ty]
       .iter()
@@ -78,42 +81,23 @@ impl Transform2 {
       .then_some(result)
   }
 
-  pub(crate) fn then(self, child: Self) -> Self {
+  pub(crate) fn from_axes(x: Point, y: Point, origin: Point, horizontal: bool) -> Self {
     Self {
-      a: self.a * child.a + self.c * child.b,
-      b: self.b * child.a + self.d * child.b,
-      c: self.a * child.c + self.c * child.d,
-      d: self.b * child.c + self.d * child.d,
-      tx: self.a * child.tx + self.c * child.ty + self.tx,
-      ty: self.b * child.tx + self.d * child.ty + self.ty,
-    }
-  }
-
-  pub(crate) fn ocs(normal: &dxf::Vector, elevation: f64) -> Self {
-    let length = normal.x.hypot(normal.y).hypot(normal.z);
-    if !length.is_finite() || length < 1.0e-12 {
-      return Self::IDENTITY;
-    }
-    let (nx, ny, nz) = (normal.x / length, normal.y / length, normal.z / length);
-    // Оси OCS строятся по алгоритму произвольной оси DXF, включая нормаль -Z.
-    let (ax, ay, az) = if nx.abs() < 1.0 / 64.0 && ny.abs() < 1.0 / 64.0 {
-      (nz, 0.0, -nx)
-    } else {
-      (-ny, nx, 0.0)
-    };
-    let axis_length = ax.hypot(ay).hypot(az);
-    let (ax, ay, az) = (ax / axis_length, ay / axis_length, az / axis_length);
-    Self {
-      a: ax,
-      b: ay,
-      c: ny * az - nz * ay,
-      d: nz * ax - nx * az,
-      tx: nx * elevation,
-      ty: ny * elevation,
+      a: x.x,
+      b: x.y,
+      c: y.x,
+      d: y.y,
+      tx: origin.x,
+      ty: origin.y,
+      horizontal,
     }
   }
 
   fn round(self, curve: RoundCurve) -> Option<RoundCurve> {
+    // Растяжение может компенсировать наклон в проекции, но сама окружность не горизонтальна.
+    if !self.horizontal {
+      return None;
+    }
     let sx = self.a.hypot(self.b);
     let sy = self.c.hypot(self.d);
     let dot = self.a * self.c + self.b * self.d;
@@ -130,29 +114,6 @@ impl Transform2 {
       approximate: curve.approximate,
     })
   }
-
-  pub(crate) fn insert(
-    location: Point,
-    base: Point,
-    scale_x: f64,
-    scale_y: f64,
-    rotation_degrees: f64,
-  ) -> Self {
-    let angle = rotation_degrees.to_radians();
-    let (sin, cos) = angle.sin_cos();
-    let a = cos * scale_x;
-    let b = sin * scale_x;
-    let c = -sin * scale_y;
-    let d = cos * scale_y;
-    Self {
-      a,
-      b,
-      c,
-      d,
-      tx: location.x - a * base.x - c * base.y,
-      ty: location.y - b * base.x - d * base.y,
-    }
-  }
 }
 
 pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
@@ -162,30 +123,55 @@ pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
   let drawing = Drawing::load_with_encoding(&mut bytes.as_slice(), encoding)?;
   let raw = crate::raw_dxf::RawDxf::from_bytes(&bytes, encoding);
   drop(bytes);
-  let (primitives, appearance, unsupported_entities) = crate::dxf_scene::extract(&drawing, &raw);
-  let mut bounds = Bounds::empty();
-  for primitive in &primitives {
-    if let Some(primitive_bounds) = primitive.bounds() {
-      bounds.include_bounds(primitive_bounds);
+  let mut scenes = crate::dxf_scene::extract_spaces(&drawing, &raw);
+  let active = scenes.iter().position(|(_, scene)| scene.bounds.is_valid());
+  for (index, (name, scene)) in scenes.iter_mut().enumerate() {
+    let warnings = &mut scene.appearance.warnings;
+    if !scene.bounds.is_valid() {
+      warnings.insert(
+        0,
+        if index == 0 {
+          "Модель не содержит доступной для показа геометрии.".into()
+        } else {
+          format!("На листе «{name}» нет доступной для показа геометрии.")
+        },
+      );
+    } else {
+      scene.bounds = padded_degenerate_bounds(scene.bounds);
+    }
+    if index != 0 && scene.unsupported_entities > 0 {
+      warnings.insert(
+        0,
+        format!(
+          "Лист «{name}» показан не полностью. Не отображено объектов оформления: {}.",
+          scene.unsupported_entities
+        ),
+      );
+    }
+    if index != 0 && active == Some(index) {
+      warnings.insert(
+        0,
+        format!(
+          "В модели нет доступной геометрии. Открыт лист «{name}». Измерения относятся к листу."
+        ),
+      );
     }
   }
-  for text in &appearance.texts {
-    bounds.include_bounds(text.bounds);
-  }
-  for fill in &appearance.fills {
-    bounds.include_bounds(fill.bounds);
-  }
-  for mask in &appearance.masks {
-    bounds.include_bounds(mask.bounds);
-  }
-  for hatch in &appearance.pattern_hatches {
-    bounds.include_bounds(hatch.overview.bounds);
-  }
-
-  if !bounds.is_valid() {
-    return Err(ImportError::NoGeometry);
-  }
-  bounds = padded_degenerate_bounds(bounds);
+  let active = active.ok_or_else(|| {
+    let details = scenes
+      .iter()
+      .flat_map(|(_, scene)| scene.appearance.warnings.iter())
+      .map(String::as_str)
+      .collect::<Vec<_>>()
+      .join(" ");
+    ImportError::NoGeometry(details)
+  })?;
+  let crate::cad_scene::SpaceContent {
+    primitives,
+    appearance,
+    bounds,
+    unsupported_entities,
+  } = crate::cad_scene::DrawingSpaces::load(scenes, active);
 
   let name = path
     .file_stem()
@@ -216,7 +202,7 @@ fn extract_primitives(drawing: &Drawing) -> (Vec<Primitive>, usize) {
 
 pub(crate) fn source_curve(
   entity: &Entity,
-  transform: Transform2,
+  transform: Transform3,
   primitive: &Primitive,
 ) -> Option<crate::cad_scene::SourceCurve> {
   use crate::cad_scene::{SourceCurve, SourceNodeKind as Kind};
@@ -271,25 +257,13 @@ pub(crate) fn source_curve(
         .iter()
         .map(|v| (point(v.x, v.y), v.bulge))
         .collect::<Vec<_>>(),
-      transform.then(Transform2::ocs(
-        &poly.extrusion_direction,
-        entity.common.elevation,
-      )),
+      transform
+        .in_ocs(&poly.extrusion_direction)
+        .plane(entity.common.elevation),
     ),
     EntityType::Polyline(poly) => {
-      let combined = if poly.flags & (8 | 16 | 64) == 0 {
-        transform.then(Transform2::ocs(&poly.normal, poly.location.z))
-      } else {
-        transform
-      };
-      polyline(
-        "Полилиния",
-        &poly
-          .vertices()
-          .map(|v| (point(v.location.x, v.location.y), v.bulge))
-          .collect::<Vec<_>>(),
-        combined,
-      );
+      let (vertices, combined) = polyline_vertices(poly, transform);
+      polyline("Полилиния", &vertices, combined);
     }
     EntityType::Arc(arc) => {
       source.kind = "Дуга";
@@ -297,12 +271,7 @@ pub(crate) fn source_curve(
       source.nodes.extend([
         (start, Kind::Vertex),
         (end, Kind::Vertex),
-        (
-          transform
-            .then(Transform2::ocs(&arc.normal, arc.center.z))
-            .apply(point(arc.center.x, arc.center.y)),
-          Kind::Center,
-        ),
+        (transform.in_ocs(&arc.normal).xy(&arc.center), Kind::Center),
       ]);
       // Начало и конец открытой дуги не становятся стыком из-за одного лишь малого радиуса.
       if !closed {
@@ -314,9 +283,7 @@ pub(crate) fn source_curve(
       source.arc_path = true;
       source.ends = None;
       source.nodes.push((
-        transform
-          .then(Transform2::ocs(&circle.normal, circle.center.z))
-          .apply(point(circle.center.x, circle.center.y)),
+        transform.in_ocs(&circle.normal).xy(&circle.center),
         Kind::Center,
       ));
     }
@@ -326,10 +293,7 @@ pub(crate) fn source_curve(
       source.nodes.extend([
         (start, Kind::Vertex),
         (end, Kind::Vertex),
-        (
-          transform.apply(point(ellipse.center.x, ellipse.center.y)),
-          Kind::Center,
-        ),
+        (transform.xy(&ellipse.center), Kind::Center),
       ]);
       if !closed {
         source.ends = None;
@@ -341,13 +305,13 @@ pub(crate) fn source_curve(
         spline
           .control_points
           .iter()
-          .map(|p| (transform.apply(point(p.x, p.y)), Kind::Control)),
+          .map(|p| (transform.xy(p), Kind::Control)),
       );
       source.nodes.extend(
         spline
           .fit_points
           .iter()
-          .map(|p| (transform.apply(point(p.x, p.y)), Kind::Fit)),
+          .map(|p| (transform.xy(p), Kind::Fit)),
       );
     }
     _ => return None,
@@ -355,20 +319,42 @@ pub(crate) fn source_curve(
   Some(source)
 }
 
+fn polyline_vertices(
+  poly: &dxf::entities::Polyline,
+  transform: Transform3,
+) -> (Vec<(Point, f64)>, Transform2) {
+  if poly.flags & (8 | 16 | 64) == 0 {
+    let vertices = poly
+      .vertices()
+      .map(|v| (point(v.location.x, v.location.y), v.bulge))
+      .collect();
+    (
+      vertices,
+      transform.in_ocs(&poly.normal).plane(poly.location.z),
+    )
+  } else {
+    // Пространственная полилиния состоит из прямых, каждая вершина имеет собственную Z.
+    let vertices = poly
+      .vertices()
+      .filter(|v| v.flags & 128 == 0 || v.flags & 64 != 0)
+      .map(|v| (transform.xy(&v.location), 0.0))
+      .collect();
+    (vertices, Transform2::IDENTITY)
+  }
+}
+
 pub(crate) fn append_entity(
-  drawing: &Drawing,
   entity: &Entity,
-  transform: Transform2,
-  depth: usize,
+  transform: Transform3,
+  units: LengthUnit,
   output: &mut Vec<Primitive>,
   unsupported: &mut usize,
 ) {
   match &entity.specific {
     EntityType::Line(line) => push_path(
       output,
-      vec![point(line.p1.x, line.p1.y), point(line.p2.x, line.p2.y)],
+      vec![transform.xy(&line.p1), transform.xy(&line.p2)],
       false,
-      transform,
     ),
     EntityType::Circle(circle) => {
       push_round(
@@ -380,7 +366,8 @@ pub(crate) fn append_entity(
           sweep: std::f64::consts::TAU,
           approximate: false,
         },
-        transform.then(Transform2::ocs(&circle.normal, circle.center.z)),
+        transform.in_ocs(&circle.normal).plane(circle.center.z),
+        units,
       );
     }
     EntityType::Arc(arc) => {
@@ -394,37 +381,28 @@ pub(crate) fn append_entity(
           sweep,
           approximate: false,
         },
-        transform.then(Transform2::ocs(&arc.normal, arc.center.z)),
+        transform.in_ocs(&arc.normal).plane(arc.center.z),
+        units,
       );
     }
     EntityType::Ellipse(ellipse) => {
-      // ELLIPSE хранит ось и нормаль в мировой системе: проецируем их полное векторное произведение.
-      let n = &ellipse.normal;
-      let a = &ellipse.major_axis;
-      let length = n.x.hypot(n.y).hypot(n.z);
-      if !length.is_finite() || length < 1e-12 {
+      let Some(minor) = ellipse_minor_axis(ellipse) else {
         *unsupported += 1;
         return;
-      }
-      let major = point(ellipse.major_axis.x, ellipse.major_axis.y);
-      let minor = point(
-        (n.y / length * a.z - n.z / length * a.y) * ellipse.minor_axis_ratio,
-        (n.z / length * a.x - n.x / length * a.z) * ellipse.minor_axis_ratio,
+      };
+      let axes = Transform2::from_axes(
+        transform.vector_xy(&ellipse.major_axis),
+        transform.vector_xy(&minor),
+        transform.xy(&ellipse.center),
+        false,
       );
-      let sweep = positive_sweep(ellipse.start_parameter, ellipse.end_parameter);
-      let closed = (sweep - std::f64::consts::TAU).abs() < 0.0001;
-      let points = sample_parametric(
+      push_ellipse(
+        output,
+        axes,
         ellipse.start_parameter,
-        ellipse.start_parameter + sweep,
-        curve_segment_count(sweep),
-        |angle| {
-          Point::new(
-            ellipse.center.x + major.x * angle.cos() + minor.x * angle.sin(),
-            ellipse.center.y + major.y * angle.cos() + minor.y * angle.sin(),
-          )
-        },
+        ellipse.end_parameter,
+        units,
       );
-      push_path(output, points, closed, transform);
     }
     EntityType::LwPolyline(polyline) => {
       let vertices: Vec<_> = polyline
@@ -432,106 +410,37 @@ pub(crate) fn append_entity(
         .iter()
         .map(|vertex| (Point::new(vertex.x, vertex.y), vertex.bulge))
         .collect();
-      let combined = transform.then(Transform2::ocs(
-        &polyline.extrusion_direction,
-        entity.common.elevation,
-      ));
+      let combined = transform
+        .in_ocs(&polyline.extrusion_direction)
+        .plane(entity.common.elevation);
       push_bulged_polyline(output, &vertices, polyline.is_closed(), combined);
     }
     EntityType::Polyline(polyline) => {
-      let vertices: Vec<_> = polyline
-        .vertices()
-        .map(|vertex| {
-          (
-            Point::new(vertex.location.x, vertex.location.y),
-            vertex.bulge,
-          )
-        })
-        .collect();
-      // Вершины 3D-полилиний уже находятся в мировой системе координат.
-      let combined = if polyline.flags & (8 | 16 | 64) == 0 {
-        transform.then(Transform2::ocs(&polyline.normal, polyline.location.z))
-      } else {
-        transform
-      };
+      let (vertices, combined) = polyline_vertices(polyline, transform);
       push_bulged_polyline(output, &vertices, polyline.is_closed(), combined);
     }
     EntityType::Spline(spline) => {
-      let points = sample_spline(spline);
+      let points = projected_spline(spline, transform);
       let new_index = output.len();
-      push_path(output, points, spline.is_closed(), transform);
+      push_path(output, points, spline.is_closed());
       if let Some(Primitive::Path { points, curves, .. }) = output.get_mut(new_index)
         && let Some(curve) = recognize_circular_spline(points)
       {
         *curves = vec![MeasureCurve::Round(curve)];
       }
     }
-    EntityType::Solid(solid) => {
-      let points = [
-        &solid.first_corner,
-        &solid.second_corner,
-        &solid.fourth_corner,
-        &solid.third_corner,
-      ]
-      .into_iter()
-      .map(|corner| {
-        Transform2::ocs(&solid.extrusion_direction, corner.z).apply(point(corner.x, corner.y))
-      })
-      .collect();
-      push_path(output, points, true, transform);
-    }
     EntityType::Face3D(face) => push_path(
       output,
       vec![
-        point(face.first_corner.x, face.first_corner.y),
-        point(face.second_corner.x, face.second_corner.y),
-        point(face.third_corner.x, face.third_corner.y),
-        point(face.fourth_corner.x, face.fourth_corner.y),
+        transform.xy(&face.first_corner),
+        transform.xy(&face.second_corner),
+        transform.xy(&face.third_corner),
+        transform.xy(&face.fourth_corner),
       ],
       true,
-      transform,
     ),
-    EntityType::ModelPoint(model_point) => output.push(Primitive::Point(
-      transform.apply(point(model_point.location.x, model_point.location.y)),
-    )),
-    EntityType::Insert(insert) if depth < MAX_RECURSION_DEPTH => {
-      if let Some(block) = drawing.blocks().find(|block| block.name == insert.name) {
-        let rows = insert.row_count.max(1) as usize;
-        let columns = insert.column_count.max(1) as usize;
-        for row in 0..rows {
-          for column in 0..columns {
-            let location = Point::new(
-              insert.location.x + column as f64 * insert.column_spacing,
-              insert.location.y + row as f64 * insert.row_spacing,
-            );
-            let insert_transform = Transform2::insert(
-              location,
-              point(block.base_point.x, block.base_point.y),
-              insert.x_scale_factor,
-              insert.y_scale_factor,
-              insert.rotation,
-            );
-            let combined = transform
-              .then(Transform2::ocs(
-                &insert.extrusion_direction,
-                insert.location.z,
-              ))
-              .then(insert_transform);
-            for block_entity in &block.entities {
-              append_entity(
-                drawing,
-                block_entity,
-                combined,
-                depth + 1,
-                output,
-                unsupported,
-              );
-            }
-          }
-        }
-      } else {
-        *unsupported += 1;
-      }
+    EntityType::ModelPoint(model_point) => {
+      output.push(Primitive::Point(transform.xy(&model_point.location)));
     }
     _ => *unsupported += 1,
   }
@@ -585,7 +494,11 @@ fn push_bulged_polyline(
     }
     points.extend(segment);
   }
-  push_path(output, points, closed, transform);
+  push_path(
+    output,
+    points.into_iter().map(|p| transform.apply(p)).collect(),
+    closed,
+  );
   if let Some(Primitive::Path { curves, .. }) = output.last_mut() {
     *curves = measure_curves;
   }
@@ -647,6 +560,10 @@ pub(crate) fn sample_bulge(start: Point, end: Point, bulge: f64) -> Vec<Point> {
 }
 
 pub(crate) fn sample_spline(spline: &dxf::entities::Spline) -> Vec<Point> {
+  projected_spline(spline, Transform3::IDENTITY)
+}
+
+fn projected_spline(spline: &dxf::entities::Spline, transform: Transform3) -> Vec<Point> {
   if spline.control_points.len() >= 2 {
     let degree =
       (spline.degree_of_curve.max(1) as usize).min(spline.control_points.len().saturating_sub(1));
@@ -656,6 +573,11 @@ pub(crate) fn sample_spline(spline: &dxf::entities::Spline) -> Vec<Point> {
       let end = spline.knot_values[point_count];
       if end > start {
         let segments = (point_count * 12).clamp(CURVE_SEGMENTS, 480);
+        let projected: Vec<_> = spline
+          .control_points
+          .iter()
+          .map(|p| transform.xy(p))
+          .collect();
         return (0..=segments)
           .filter_map(|index| {
             let ratio = index as f64 / segments as f64;
@@ -664,7 +586,7 @@ pub(crate) fn sample_spline(spline: &dxf::entities::Spline) -> Vec<Point> {
             } else {
               start + (end - start) * ratio
             };
-            evaluate_spline(spline, degree, parameter)
+            evaluate_spline(spline, &projected, degree, parameter)
           })
           .collect();
       }
@@ -676,13 +598,15 @@ pub(crate) fn sample_spline(spline: &dxf::entities::Spline) -> Vec<Point> {
   } else {
     &spline.control_points
   };
-  source
-    .iter()
-    .map(|point| Point::new(point.x, point.y))
-    .collect()
+  source.iter().map(|p| transform.xy(p)).collect()
 }
 
-fn evaluate_spline(spline: &dxf::entities::Spline, degree: usize, parameter: f64) -> Option<Point> {
+fn evaluate_spline(
+  spline: &dxf::entities::Spline,
+  projected: &[Point],
+  degree: usize,
+  parameter: f64,
+) -> Option<Point> {
   let count = spline.control_points.len();
   let knots = &spline.knot_values;
   let last_span = count.saturating_sub(1);
@@ -695,7 +619,7 @@ fn evaluate_spline(spline: &dxf::entities::Spline, degree: usize, parameter: f64
   let mut working = Vec::with_capacity(degree + 1);
   for local in 0..=degree {
     let index = span - degree + local;
-    let source = &spline.control_points[index];
+    let source = projected[index];
     let weight = spline.weight_values.get(index).copied().unwrap_or(1.0);
     working.push((source.x * weight, source.y * weight, weight));
   }
@@ -723,11 +647,7 @@ fn evaluate_spline(spline: &dxf::entities::Spline, degree: usize, parameter: f64
   (result.2.abs() > 1.0e-12).then(|| Point::new(result.0 / result.2, result.1 / result.2))
 }
 
-fn push_path(output: &mut Vec<Primitive>, points: Vec<Point>, closed: bool, transform: Transform2) {
-  let points: Vec<_> = points
-    .into_iter()
-    .map(|point| transform.apply(point))
-    .collect();
+fn push_path(output: &mut Vec<Primitive>, points: Vec<Point>, closed: bool) {
   if points.len() >= 2 {
     let curves = if points.len() == 2 {
       vec![MeasureCurve::Line {
@@ -750,19 +670,59 @@ fn push_path(output: &mut Vec<Primitive>, points: Vec<Point>, closed: bool, tran
   }
 }
 
-fn push_round(output: &mut Vec<Primitive>, curve: RoundCurve, transform: Transform2) {
+fn push_ellipse(
+  output: &mut Vec<Primitive>,
+  axes: Transform2,
+  start: f64,
+  end: f64,
+  units: LengthUnit,
+) {
+  use std::f64::consts::TAU;
+  let sweep = positive_sweep(start, end);
+  let tolerance = crate::diagnostics::JOIN_TOLERANCE / units.factor();
+  // Неполный оборот сохраняет оба конца. Стыковку в пределах допуска проверяет граф детали.
+  let at = |angle: f64| axes.apply(point(angle.cos(), angle.sin()));
+  let closed = (end - start).abs() == TAU
+    || ((TAU - sweep).abs() <= 1e-12 && crate::planar::distance(at(start), at(end)) <= tolerance);
+  // Верхняя оценка отклонения хорды от кривой — max|p''| * шаг² / 8.
+  // Норма обеих осей учитывает сдвиг угла между ними при неравномерном масштабе.
+  let radius = axes.a.hypot(axes.b).hypot(axes.c.hypot(axes.d));
+  let full = ((TAU * (radius / (8.0 * tolerance)).sqrt()).ceil() as usize)
+    .clamp(24, 2048)
+    .next_multiple_of(4);
+  let segments = ((full as f64 * sweep.abs() / TAU).ceil() as usize).clamp(4, full);
+  let mut points = sample_parametric(start, start + sweep, segments, at);
+  points[segments] = if closed { points[0] } else { at(end) };
+  push_path(output, points, closed);
+}
+
+fn push_round(
+  output: &mut Vec<Primitive>,
+  curve: RoundCurve,
+  transform: Transform2,
+  units: LengthUnit,
+) {
+  let Some(round) = transform.round(curve) else {
+    let axes = Transform2::from_axes(
+      transform.vector(point(curve.radius, 0.0)),
+      transform.vector(point(0.0, curve.radius)),
+      transform.apply(curve.center),
+      false,
+    );
+    push_ellipse(output, axes, curve.start, curve.start + curve.sweep, units);
+    return;
+  };
   let points = sample_parametric(
     curve.start,
     curve.start + curve.sweep,
     curve_segment_count(curve.sweep),
-    |angle| curve.point_at(angle),
+    |angle| transform.apply(curve.point_at(angle)),
   );
-  push_path(output, points, curve.is_full(), transform);
-  if let (Some(curve), Some(Primitive::Path { curves, .. })) =
-    (transform.round(curve), output.last_mut())
-  {
-    *curves = vec![MeasureCurve::Round(curve)];
-  }
+  output.push(Primitive::Path {
+    points,
+    closed: round.is_full(),
+    curves: vec![MeasureCurve::Round(round)],
+  });
 }
 
 fn recognize_circular_spline(points: &[Point]) -> Option<RoundCurve> {
@@ -854,14 +814,6 @@ fn degree_sweep(start_degrees: f64, end_degrees: f64) -> (f64, f64) {
   (start, positive_sweep(start, end))
 }
 
-fn positive_sweep(start: f64, end: f64) -> f64 {
-  let mut sweep = end - start;
-  while sweep <= 0.0 {
-    sweep += std::f64::consts::TAU;
-  }
-  sweep.min(std::f64::consts::TAU)
-}
-
 fn padded_degenerate_bounds(mut bounds: Bounds) -> Bounds {
   if bounds.width() < 1.0e-9 {
     bounds.min.x -= 0.5;
@@ -879,6 +831,10 @@ const fn point(x: f64, y: f64) -> Point {
 }
 
 #[cfg(test)]
+#[path = "dxf_import/projection_tests.rs"]
+mod projection_tests;
+
+#[cfg(test)]
 mod tests {
   use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -888,6 +844,428 @@ mod tests {
   };
 
   use super::*;
+
+  const SQUARE: &str = concat!(
+    "0\nLWPOLYLINE\n90\n4\n70\n1\n",
+    "10\n0\n20\n0\n10\n100\n20\n0\n10\n100\n20\n100\n10\n0\n20\n100\n",
+  );
+  const HOLE: &str = "10\n50\n20\n50\n40\n10\n";
+
+  fn sample(definitions: &str, entities: &str, objects: &str) -> Result<DrawingItem, ImportError> {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("контроль.dxf");
+    std::fs::write(
+      &path,
+      format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n{definitions}0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n{objects}0\nEOF\n"
+      ),
+    )
+    .unwrap();
+    load_dxf(&path)
+  }
+
+  fn check_square(item: &DrawingItem, radius: f64) {
+    assert!(item.units.is_known());
+    assert_eq!(item.units.factor(), 1.0);
+    let region = crate::region::measure_region(item, Point::new(15.0, 25.0)).unwrap();
+    assert_eq!(region.holes, usize::from(radius > 0.0));
+    let pi = std::f64::consts::PI;
+    assert!((region.area - (10_000.0 - radius * radius * pi)).abs() < 1e-6);
+    assert!((region.perimeter - (400.0 + 2.0 * radius * pi)).abs() < 1e-6);
+  }
+
+  #[test]
+  #[ignore = "Нужна локальная папка примеров DXF_AUDIT_FIXTURES"]
+  fn audit_model_and_layer_pairs() {
+    let base = PathBuf::from(std::env::var_os("DXF_AUDIT_FIXTURES").unwrap());
+    let load = |file: &str| load_dxf(&base.join(file)).unwrap();
+    for (name, radius) in [
+      ("11-sheet.dxf", 5.0),
+      ("12-paper.dxf", 0.0),
+      ("35-hole-control.dxf", 10.0),
+      ("36-solid-control.dxf", 0.0),
+      ("39-layer-case.dxf", 0.0),
+      ("39-layer-hidden.dxf", 0.0),
+    ] {
+      let item = load(name);
+      assert_eq!(item.appearance.spaces.active, 0, "{name}");
+      assert_eq!(item.appearance.spaces.items[1].name, "Layout1");
+      check_square(&item, radius);
+    }
+    for (prefix, visible) in [("29-layer", 1), ("30-block", 2)] {
+      for case in ["upper", "lower"] {
+        let item = load(&format!("{prefix}-{case}.dxf"));
+        assert_eq!(item.unsupported_entities, 0);
+        assert_eq!(item.primitives.len(), 2);
+        assert_eq!(
+          (0..2)
+            .filter(|i| item.appearance.primitive_visible(*i))
+            .count(),
+          visible
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn model_measurements_ignore_paper_circles_and_viewports() {
+    check_square(&sample("", SQUARE, "").unwrap(), 0.0);
+    let hole = format!("{SQUARE}0\nCIRCLE\n{HOLE}");
+    check_square(&sample("", &hole, "").unwrap(), 10.0);
+    let viewport = format!("{hole}0\nVIEWPORT\n67\n1\n410\nПлан\n");
+    check_square(&sample("", &viewport, "").unwrap(), 10.0);
+    for paper in ["67\n1\n", "410\nПлан\n", "67\n1\n410\nПлан\n"] {
+      let source = format!("{SQUARE}0\nCIRCLE\n{paper}{HOLE}");
+      check_square(&sample("", &source, "").unwrap(), 0.0);
+    }
+  }
+
+  #[test]
+  fn model_names_resolve_hidden_layer_and_nested_block_ignoring_case() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\nCUT\n70\n0\n62\n-3\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n",
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPLATE\n70\n0\n10\n0\n20\n0\n",
+      "0\nCIRCLE\n8\ncut\n10\n50\n20\n50\n40\n10\n0\nENDBLK\n",
+      "0\nBLOCK\n2\nСборка\n70\n0\n10\n0\n20\n0\n0\nINSERT\n2\nplate\n0\nENDBLK\n0\nENDSEC\n",
+    );
+    for entity in [
+      format!("0\nCIRCLE\n8\ncut\n{HOLE}"),
+      "0\nINSERT\n2\nсБОРКА\n".into(),
+    ] {
+      let mut item = sample(definitions, &format!("{SQUARE}{entity}"), "").unwrap();
+      assert_eq!(item.unsupported_entities, 0);
+      assert_eq!(item.primitives.len(), 2);
+      let layer = item.appearance.styles[1].layer;
+      assert_eq!(item.appearance.layers[layer].name, "CUT");
+      assert_eq!(
+        item
+          .appearance
+          .layers
+          .iter()
+          .filter(|l| l.name.eq_ignore_ascii_case("CUT"))
+          .count(),
+        1
+      );
+      assert!(!item.appearance.primitive_visible(1));
+      check_square(&item, 0.0);
+      item.appearance.layers[layer].visible = true;
+      check_square(&item, 10.0);
+    }
+  }
+
+  #[test]
+  fn model_counts_only_missing_geometry_of_inserted_blocks() {
+    let definitions = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nDetail\n70\n0\n10\n0\n20\n0\n0\nMULTILEADER\n0\nENDBLK\n0\nENDSEC\n";
+    check_square(&sample(definitions, SQUARE, "").unwrap(), 0.0);
+    let copies = format!("{SQUARE}0\nINSERT\n2\nDetail\n0\nINSERT\n2\nDetail\n");
+    let item = sample(definitions, &copies, "").unwrap();
+    assert_eq!(item.unsupported_entities, 2);
+    assert!(crate::region::measure_region(&item, Point::new(10.0, 10.0)).is_err());
+    let item = sample("", &format!("{SQUARE}0\nMULTILEADER\n410\nModel\n"), "").unwrap();
+    assert_eq!(item.unsupported_entities, 1);
+    assert!(crate::region::measure_region(&item, Point::new(10.0, 10.0)).is_err());
+    let mixed = format!(
+      "{SQUARE}0\nRAY\n10\n0\n20\n0\n11\n1\n21\n0\n0\nVIEWPORT\n410\nModel\n0\nVIEWPORT\n410\nЛист\n0\nMULTILEADER\n410\nЛист\n"
+    );
+    let item = sample("", &mixed, "").unwrap();
+    assert_eq!(item.unsupported_entities, 2);
+    assert_eq!(item.appearance.spaces.items[1].unsupported_entities, 2);
+    assert!(item.appearance.warnings.iter().any(|w| w.contains("RAY")));
+    assert!(
+      !item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("MULTILEADER"))
+    );
+    assert!(crate::region::measure_region(&item, Point::new(10.0, 10.0)).is_err());
+  }
+
+  const FILL: &str = concat!(
+    "70\n1\n91\n1\n92\n2\n72\n0\n73\n1\n93\n4\n",
+    "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n5\n10\n0\n20\n5\n",
+    "97\n0\n75\n0\n76\n1\n98\n0\n",
+  );
+
+  #[test]
+  fn elevation_hatch_text_and_polyline_share_the_same_inclined_plane() {
+    let definitions = format!(
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPlate\n70\n0\n10\n0\n20\n0\n30\n0\n\
+       0\nHATCH\n5\nB1\n30\n50\n{FILL}\
+       0\nLWPOLYLINE\n5\nB2\n90\n4\n70\n1\n38\n50\n\
+       10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n5\n10\n0\n20\n5\n\
+       0\nTEXT\n5\nB3\n10\n0\n20\n0\n30\n50\n40\n2\n1\nTest\n\
+       0\nENDBLK\n0\nENDSEC\n"
+    );
+    let item = sample(
+      &definitions,
+      "0\nINSERT\n2\nPlate\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0.6\n230\n0.8\n",
+      "",
+    )
+    .unwrap();
+    assert_eq!(item.unsupported_entities, 0);
+    let fill = &item.appearance.fills[0];
+    assert_eq!(fill.bounds.min, point(-10.0, 26.0));
+    assert_eq!(fill.bounds.max, point(0.0, 30.0));
+    assert_eq!(item.primitives[0].bounds(), Some(fill.bounds));
+    assert_eq!(item.appearance.texts[0].origin, point(0.0, 30.0));
+    let nodes = &item.appearance.source_curves[&0].nodes;
+    assert_eq!(nodes.len(), 4);
+    assert!(nodes.iter().all(|(p, _)| fill.vertices.contains(p)));
+    for object in &item.appearance.elevations[..2] {
+      let z = object.range.unwrap();
+      assert_eq!((z.min, z.max), (40.0, 43.0));
+    }
+  }
+
+  #[test]
+  fn localized_model_owner_keeps_geometry_and_unknown_entities_without_layout_objects() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n1\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nENDTAB\n0\nENDSEC\n",
+    );
+    let square = SQUARE.replace("90\n4\n", "330\nA\n90\n4\n");
+    for title in ["Модель", "Model", "Modell"] {
+      let model = format!("330\nA\n67\n0\n410\n{title}\n");
+      let entities = format!("{square}0\nCIRCLE\n{model}{HOLE}0\nMULTILEADER\n{model}");
+      let item = sample(definitions, &entities, "").unwrap();
+      assert_eq!(item.primitives.len(), 2, "{title}");
+      assert_eq!(item.unsupported_entities, 1);
+      assert_eq!(item.appearance.spaces.items.len(), 1);
+      assert!(
+        item
+          .appearance
+          .warnings
+          .iter()
+          .any(|w| w.contains("MULTILEADER"))
+      );
+      assert!(crate::region::measure_region(&item, Point::new(15.0, 25.0)).is_err());
+      let entities = format!("{square}0\nCIRCLE\n{model}{HOLE}");
+      check_square(&sample(definitions, &entities, "").unwrap(), 10.0);
+    }
+  }
+
+  #[test]
+  fn localized_model_owner_does_not_mask_a_real_sheet_or_redirect_a_nested_block() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n3\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\nB\n2\n*Paper_Space\n",
+      "0\nBLOCK_RECORD\n5\nC\n2\nPART\n0\nENDTAB\n0\nENDSEC\n",
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPART\n330\nC\n70\n0\n10\n0\n20\n0\n",
+      "0\nCIRCLE\n330\nC\n67\n0\n410\nМодель\n10\n50\n20\n50\n40\n10\n0\nENDBLK\n0\nENDSEC\n",
+    );
+    let entities = format!(
+      "{SQUARE}0\nINSERT\n330\nA\n67\n0\n410\nМодель\n2\npart\n0\nINSERT\n330\nB\n67\n1\n410\nФасад\n2\nPART\n10\n100\n0\nVIEWPORT\n330\nB\n"
+    );
+    let mut item = sample(definitions, &entities, "").unwrap();
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    assert_eq!(item.appearance.spaces.items[1].name, "Фасад");
+    assert!(item.appearance.warnings.is_empty());
+    check_square(&item, 10.0);
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.primitives.len(), 1);
+    assert_eq!(item.bounds.center().x, 150.0);
+    assert_eq!(item.unsupported_entities, 1);
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("VIEWPORT"))
+    );
+  }
+
+  #[test]
+  fn localized_model_owner_uses_the_container_when_space_objects_are_in_blocks() {
+    let definitions = format!(
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*Model_Space\n330\nA\n70\n0\n10\n0\n20\n0\n{SQUARE}0\nCIRCLE\n330\nA\n67\n0\n410\nМодель\n{HOLE}0\nENDBLK\n0\nBLOCK\n2\n*Paper_Space0\n330\nB\n70\n0\n10\n0\n20\n0\n0\nMULTILEADER\n330\nB\n67\n1\n410\nВид\n0\nENDBLK\n0\nENDSEC\n"
+    );
+    let item = sample(&definitions, "", "").unwrap();
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    assert_eq!(item.appearance.spaces.items[1].name, "Вид");
+    assert_eq!(item.appearance.spaces.items[1].unsupported_entities, 1);
+    assert!(item.appearance.warnings.is_empty());
+    check_square(&item, 10.0);
+  }
+
+  #[test]
+  fn localized_model_owner_warns_when_group_410_names_an_existing_sheet() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n2\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\nB\n2\n*Paper_Space\n",
+      "0\nENDTAB\n0\nENDSEC\n",
+    );
+    let entities = format!(
+      "{SQUARE}0\nCIRCLE\n330\nA\n67\n0\n410\nФасад\n{HOLE}0\nMULTILEADER\n330\nA\n67\n0\n410\nФасад\n0\nLINE\n330\nB\n67\n1\n410\nФасад\n10\n1\n20\n1\n11\n2\n21\n2\n"
+    );
+    let mut item = sample(definitions, &entities, "").unwrap();
+    assert_eq!(item.primitives.len(), 2);
+    assert_eq!(item.unsupported_entities, 1);
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("MULTILEADER"))
+    );
+    assert!(item.appearance.warnings.iter().any(|w| w.contains("410")));
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.primitives.len(), 1);
+    assert_eq!(item.unsupported_entities, 0);
+    assert!(item.appearance.warnings.is_empty());
+  }
+
+  #[test]
+  fn shared_owner_reuses_the_layout_name_even_if_the_first_record_has_no_title() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n1\n",
+      "0\nBLOCK_RECORD\n5\nAB\n2\n*Paper_Space\n0\nENDTAB\n0\nENDSEC\n",
+    );
+    let fill = FILL.replace("97\n0\n", "97\n1\n330\nAB\n");
+    let entities = format!(
+      "{SQUARE}0\nVIEWPORT\n330\nAB\n0\nCIRCLE\n330\nAB\n410\nСхема\n{HOLE}0\nHATCH\n{fill}"
+    );
+    let mut item = sample(definitions, &entities, "").unwrap();
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    assert_eq!(item.appearance.spaces.items[1].name, "Схема");
+    assert_eq!(item.appearance.fills.len(), 1);
+    check_square(&item, 0.0);
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.unsupported_entities, 1);
+    assert_eq!(item.primitives.len(), 1);
+    assert!(item.appearance.fills.is_empty());
+  }
+
+  #[test]
+  fn two_layouts_use_owners_tab_order_and_per_space_warnings_and_layers() {
+    use crate::cad_scene::select_space;
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n3\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n340\nD\n",
+      "0\nBLOCK_RECORD\n5\nB\n2\n*Paper_Space\n340\nE\n",
+      "0\nBLOCK_RECORD\n5\nC\n2\n*Paper_Space0\n340\nF\n0\nENDTAB\n0\nENDSEC\n",
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*Paper_Space0\n330\nC\n70\n0\n10\n0\n20\n0\n",
+      "0\nMTEXT\n5\nA1\n40\n2.5\n41\n15\n1\nВид сверху\n0\nENDBLK\n0\nENDSEC\n",
+    );
+    let objects = concat!(
+      "0\nSECTION\n2\nOBJECTS\n0\nLAYOUT\n5\nD\n330\n3\n100\nAcDbLayout\n1\nModel\n71\n0\n330\nA\n",
+      "0\nLAYOUT\n5\nF\n330\n3\n100\nAcDbPlotSettings\n1\nPlotter\n100\nAcDbLayout\n1\nВерх\n71\n2\n330\nC\n",
+      "0\nLAYOUT\n5\nE\n330\n3\n100\nAcDbLayout\n1\nФасад\n71\n1\n330\nB\n0\nENDSEC\n",
+    );
+    let entities = format!(
+      "{SQUARE}0\nCIRCLE\n5\nB1\n102\n{{ACAD_REACTORS\n330\nA\n102\n}}\n330\nB\n{HOLE}0\nVIEWPORT\n330\nB\n0\nHATCH\n330\nC\n{FILL}0\nMTEXT\n410\nверх\n40\n4\n41\n25\n1\nУзел\n"
+    );
+    let mut item = sample(definitions, &entities, objects).unwrap();
+    assert!(!item.path.exists());
+    let tabs = &item.appearance.spaces.items;
+    assert_eq!(
+      tabs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+      ["Модель", "Фасад", "Верх"]
+    );
+    assert!(tabs.iter().all(|s| s.available));
+    assert!(tabs[0].is_model && !tabs[1].is_model && !tabs[2].is_model);
+    assert_eq!(tabs[1].unsupported_entities, 1);
+    assert!(tabs[1].warnings.iter().any(|w| w.contains("VIEWPORT")));
+    assert_eq!(tabs[2].unsupported_entities, 0);
+    assert!(item.appearance.warnings.is_empty());
+    assert!(item.appearance.texts.is_empty() && item.appearance.fills.is_empty());
+    check_square(&item, 0.0);
+    let layer = item.appearance.styles[0].layer;
+    item.appearance.layers[layer].visible = false;
+    item.scale = 2.0;
+    item.offset = Point::new(-5.0, 80.0);
+    item.rotation = crate::geometry::Rotation::new(1.0);
+    select_space(&mut item, 1).unwrap();
+    assert_eq!(item.unsupported_entities, 1);
+    assert_eq!(item.primitives.len(), 1);
+    assert!(item.appearance.primitive_visible(0));
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("не полностью"))
+    );
+    assert!(crate::region::measure_region(&item, Point::new(50.0, 50.0)).is_err());
+    select_space(&mut item, 2).unwrap();
+    assert_eq!(item.unsupported_entities, 0);
+    assert!(item.primitives.is_empty());
+    assert_eq!(item.appearance.fills.len(), 1);
+    assert_eq!(item.appearance.texts.len(), 2);
+    assert_eq!(item.appearance.texts[0].width, 15.0);
+    assert_eq!(item.appearance.texts[1].width, 25.0);
+    assert!(
+      !item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("VIEWPORT"))
+    );
+    assert!(select_space(&mut item, 10).is_err());
+    assert_eq!(item.appearance.spaces.active, 2);
+    select_space(&mut item, 0).unwrap();
+    assert_eq!(item.scale, 2.0);
+    assert_eq!(item.offset, Point::new(-5.0, 80.0));
+    assert_eq!(item.rotation.radians(), 1.0);
+    assert!(!item.appearance.layers[layer].visible);
+    assert!(item.appearance.warnings.is_empty());
+    item.appearance.reset_layers();
+    check_square(&item, 0.0);
+  }
+
+  #[test]
+  fn paper_only_drawing_chooses_first_renderable_text_or_hatch() {
+    use crate::cad_scene::select_space;
+    let entities = format!(
+      "0\nVIEWPORT\n410\nПустой\n0\nHATCH\n410\nЗаливка\n{FILL}0\nMTEXT\n67\n1\n410\nТекст\n40\n2\n1\nПлан\n"
+    );
+    let mut item = sample("", &entities, "").unwrap();
+    assert_eq!(item.appearance.spaces.active, 2);
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("В модели нет"))
+    );
+    assert_eq!(item.appearance.fills.len(), 1);
+    assert_eq!(item.bounds.width(), 10.0);
+    assert_eq!(item.bounds.height(), 5.0);
+    assert!(select_space(&mut item, 0).unwrap_err().contains("Модель"));
+    assert!(select_space(&mut item, 1).unwrap_err().contains("VIEWPORT"));
+    assert_eq!(item.appearance.spaces.active, 2);
+    select_space(&mut item, 3).unwrap();
+    assert_eq!(item.appearance.texts[0].text, "План");
+    assert!(item.appearance.fills.is_empty());
+    assert_eq!(item.unsupported_entities, 0);
+    let error = sample("", "0\nVIEWPORT\n410\nПустой\n", "")
+      .unwrap_err()
+      .to_string();
+    assert!(error.contains("Модель") && error.contains("Пустой") && error.contains("VIEWPORT"));
+  }
+
+  #[test]
+  fn anonymous_hatches_dimensions_and_nested_inserts_inherit_their_space() {
+    let definitions = format!(
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nTile\n70\n0\n10\n0\n20\n0\n0\nHATCH\n8\n0\n{FILL}0\nENDBLK\n0\nBLOCK\n2\nGroup\n70\n0\n10\n0\n20\n0\n0\nINSERT\n2\ntile\n0\nENDBLK\n0\nBLOCK\n2\n*D1\n70\n0\n10\n0\n20\n0\n0\nLINE\n10\n0\n20\n0\n11\n40\n21\n5\n0\nENDBLK\n0\nENDSEC\n"
+    );
+    let entities = format!(
+      "{SQUARE}0\nINSERT\n2\nGROUP\n10\n20\n0\nINSERT\n2\ngroup\n10\n40\n0\nINSERT\n2\nGroup\n10\n60\n410\nВид\n0\nARC_DIMENSION\n2\n*d1\n410\nВид\n0\nHATCH\n410\nВид\n{FILL}0\nHATCH\n410\nВид\n91\n3\n"
+    );
+    let mut item = sample(&definitions, &entities, "").unwrap();
+    check_square(&item, 0.0);
+    assert_eq!(item.appearance.fills.len(), 2);
+    assert_eq!(item.appearance.fills[0].bounds.min.x, 20.0);
+    assert_eq!(item.appearance.fills[1].bounds.min.x, 40.0);
+    assert_eq!(item.primitives.len(), 1);
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.appearance.fills.len(), 2);
+    assert_eq!(item.appearance.fills[0].bounds.min.x, 60.0);
+    assert_eq!(item.appearance.fills[1].bounds.min.x, 0.0);
+    assert_eq!(item.primitives.len(), 1);
+    assert!(!item.appearance.primitive_diagnostic(0));
+    assert_eq!(item.unsupported_entities, 1);
+  }
 
   #[test]
   fn legacy_dxf_keeps_cyrillic_layer_names() {
@@ -1002,10 +1380,37 @@ mod tests {
     );
   }
 
+  fn reference_fonts(default_font: &str) -> Vec<String> {
+    let files = [
+      "GOST_Common Italic.ttf",
+      "ARIALN.TTF",
+      default_font,
+      "GOST_Common.ttf",
+      default_font,
+      default_font,
+    ];
+    files
+      .into_iter()
+      .enumerate()
+      .map(|(i, file)| crate::dxf_scene::font_warning(file, &format!("СГЕНЕРИР_СТИЛЬ_{}", i + 1)))
+      .collect()
+  }
+
   #[test]
   #[ignore = "Нужен локальный эталон DXF_REFERENCE_FIXTURE, чертёж не публикуется"]
   fn reference_drawing_has_no_missing_entities() {
-    let path = std::env::var_os("DXF_REFERENCE_FIXTURE").expect("Задайте DXF_REFERENCE_FIXTURE");
+    check_reference("DXF_REFERENCE_FIXTURE", "");
+  }
+
+  #[test]
+  #[ignore = "Нужен локальный DXF_CONVERTED_REFERENCE_FIXTURE после преобразования DWG"]
+  fn converted_plan_keeps_geometry_and_known_font_substitutions() {
+    // Конвертер записывает txt в трёх стилях без заданного файла шрифта.
+    check_reference("DXF_CONVERTED_REFERENCE_FIXTURE", "txt");
+  }
+
+  fn check_reference(variable: &str, default_font: &str) {
+    let path = std::env::var_os(variable).unwrap_or_else(|| panic!("Задайте {variable}"));
     let started = std::time::Instant::now();
     let item = load_dxf(Path::new(&path)).unwrap();
     eprintln!(
@@ -1025,13 +1430,23 @@ mod tests {
       item.unsupported_entities, 0,
       "Часть эталонного чертежа не отображается"
     );
-    assert!(item.appearance.warnings.is_empty());
+    let mut expected = reference_fonts(default_font);
+    let mut actual = item.appearance.warnings.clone();
+    expected.sort();
+    actual.sort();
+    assert_eq!(
+      actual, expected,
+      "Изменились предупреждения импорта эталона"
+    );
+    assert!(item.appearance.spaces.items[item.appearance.spaces.active].is_model);
+    assert!(item.units.is_known());
+    assert_eq!(item.units.factor(), 1.0);
     assert_eq!(item.appearance.layers.len(), 168);
     assert_eq!(item.appearance.source_counts["HATCH"], 566);
     assert_eq!(item.appearance.source_counts["ARC_DIMENSION"], 7);
     assert_eq!(item.appearance.texts.len(), 337);
     assert_eq!(item.appearance.fills.len(), 735);
-    assert!(item.primitives.len() > 110_000);
+    assert_eq!(item.primitives.len(), 113_151);
     assert_eq!(item.appearance.styles.len(), item.primitives.len());
     assert!(item.appearance.fills.iter().all(|fill| {
       !fill.indices.is_empty()
@@ -1052,14 +1467,20 @@ mod tests {
 
   #[test]
   fn insert_transform_respects_base_point_rotation_and_scale() {
-    let transform = Transform2::insert(
-      Point::new(100.0, 50.0),
-      Point::new(10.0, 0.0),
-      2.0,
-      3.0,
-      90.0,
+    let base = DxfPoint::new(10.0, 0.0, 0.0);
+    let transform = Transform3::insert(
+      &Insert {
+        location: DxfPoint::new(100.0, 50.0, 0.0),
+        x_scale_factor: 2.0,
+        y_scale_factor: 3.0,
+        rotation: 90.0,
+        ..Default::default()
+      },
+      &base,
+      0,
+      0,
     );
-    let result = transform.apply(Point::new(10.0, 0.0));
+    let result = transform.xy(&base);
     assert!((result.x - 100.0).abs() < 0.001);
     assert!((result.y - 50.0).abs() < 0.001);
   }
@@ -1182,7 +1603,9 @@ mod tests {
 
   #[test]
   fn ocs_accounts_for_elevation_and_normalizes_normal() {
-    let projected = Transform2::ocs(&Vector::new(0.0, 2.0, 0.0), 7.0).apply(Point::new(10.0, 20.0));
+    let projected = Transform3::ocs(&Vector::new(0.0, 2.0, 0.0))
+      .plane(7.0)
+      .apply(Point::new(10.0, 20.0));
     assert_eq!(projected, Point::new(-10.0, 7.0));
   }
 

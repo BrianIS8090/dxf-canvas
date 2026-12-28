@@ -9,7 +9,7 @@ using CSMath;
 Console.OutputEncoding = new UTF8Encoding(false);
 
 // Синтетический чертёж для автоматических проверок; производственные файлы не публикуются.
-if (args.Length == 2 && args[0] == "--write-test-dwg")
+if (args.Length == 2 && args[0] is "--write-test-dwg" or "--write-test-layouts-dwg")
 {
   Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
   var document = new CadDocument(ACadVersion.AC1032);
@@ -23,6 +23,13 @@ if (args.Length == 2 && args[0] == "--write-test-dwg")
     document.Entities.Add(new Line(a, b) { Layer = contour });
   document.Entities.Add(new Circle { Center = new XYZ(80, 50, 0), Radius = 5, Layer = contour });
   document.Entities.Add(new TextEntity { Value = "Тест DWG", InsertPoint = new XYZ(20, 80, 0), Height = 3, Layer = contour });
+  if (args[0] == "--write-test-layouts-dwg")
+  {
+    document.PaperSpace.Entities.Add(new Circle { Center = new XYZ(50, 50, 0), Radius = 10 });
+    var detail = new ACadSharp.Objects.Layout("Узел", "*Paper_Space0") { TabOrder = 2 };
+    document.Layouts.Add(detail);
+    detail.AssociatedBlock.Entities.Add(new Line(new XYZ(0, 0, 0), new XYZ(35, 25, 0)));
+  }
   using var stream = new FileStream(args[1], FileMode.CreateNew, FileAccess.Write);
   DwgWriter.Write(stream, document, new DwgWriterConfiguration());
   return 0;

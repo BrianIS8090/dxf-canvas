@@ -8,146 +8,228 @@ use eframe::egui::Color32;
 
 use crate::{
   cad_scene::{
-    Appearance, CadFill, CadPatternHatch, CadText, DrawStep, EntityStyle, Layer, indexed_color,
+    Appearance, CadFill, CadPatternHatch, CadText, DrawStep, EntityStyle, Layer, SpaceContent,
+    indexed_color,
   },
   dxf_import::{Transform2, append_entity},
   elevation::{ElevationObject, Transform3, ZRange},
   geometry::{Bounds, Point, Primitive},
-  raw_dxf::{RawDxf, Record},
+  raw_dxf::{Entry, RawDxf, Record, name_key},
 };
 
 const DRAWING_HATCH_SEGMENT_LIMIT: usize = 200_000;
 
-pub fn extract(drawing: &Drawing, raw: &RawDxf) -> (Vec<Primitive>, Appearance, usize) {
-  // Сопоставляем также MTEXT без handle; повторные вставки блока используют одну запись.
-  let mut mtexts = HashMap::new();
-  let mut index_texts = |name: &str, entities: Vec<&Entity>| {
-    if let Some(records) = raw.mtexts.get(name) {
-      for (entity, record) in entities
-        .into_iter()
-        .filter(|entity| matches!(entity.specific, EntityType::MText(_)))
-        .zip(records)
-      {
-        mtexts.insert(entity as *const Entity as usize, record);
-      }
+pub(crate) fn font_warning(file: &str, style: &str) -> String {
+  let reason = if file.is_empty() {
+    format!("В стиле «{style}» не указан шрифт. Используется резервный шрифт.")
+  } else if file.to_ascii_lowercase().ends_with(".shx") {
+    format!("Шрифт SHX «{file}» (стиль «{style}») не поддерживается и заменён на резервный.")
+  } else {
+    format!("Шрифт «{file}» (стиль «{style}») заменён на резервный.")
+  };
+  format!("{reason} Форма и ширина букв могут отличаться от исходного чертежа.")
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+  Entity(&'a Entity, Option<&'a Record>),
+  Extra(&'a Record),
+  Missing(&'a str),
+}
+
+struct Ordered<'a> {
+  source: Source<'a>,
+  entry: Option<&'a Entry>,
+  handle: u64,
+}
+
+struct Block<'a> {
+  definition: &'a dxf::Block,
+  sources: Vec<Source<'a>>,
+}
+
+// Объединяем обычные и дополнительные записи до разделения на вкладки.
+// Пропущенные библиотекой объекты остаются в той же последовательности, что и в DXF.
+fn sources<'a>(raw: &'a RawDxf, key: &str, entities: Vec<&'a Entity>) -> Vec<Ordered<'a>> {
+  let handles: HashMap<_, _> = entities
+    .iter()
+    .enumerate()
+    .filter(|(_, entity)| key.is_empty() && entity.common.handle.0 != 0)
+    .map(|(i, entity)| (entity.common.handle.0, i))
+    .collect();
+  let mut used = vec![false; entities.len()];
+  let mut cursor = 0;
+  let mut extras = raw.extras.get(key).into_iter().flatten();
+  let mut mtexts = raw.mtexts.get(key).into_iter().flatten();
+  let mut wipeouts = raw.wipeouts.get(key).into_iter().flatten();
+  let mut order = Vec::with_capacity(entities.len());
+  let mut attributes = 0;
+  for entry in raw.sequence.get(key).into_iter().flatten() {
+    let kind = entry.kind.as_str();
+    if kind == "ATTRIB" && attributes > 0 {
+      // Эти атрибуты уже входят в INSERT и отрисовываются при каждой вставке.
+      attributes -= 1;
+      continue;
     }
-  };
-  index_texts("", drawing.entities().collect());
-  for block in drawing.blocks() {
-    index_texts(&block.name, block.entities.iter().collect());
-  }
-  let mut wipeouts = HashMap::new();
-  let mut index_masks = |name: &str, entities: Vec<&Entity>| {
-    if let Some(records) = raw.wipeouts.get(name) {
-      for (entity, record) in entities
-        .into_iter()
-        .filter(|e| matches!(e.specific, EntityType::Wipeout(_)))
-        .zip(records)
-      {
-        wipeouts.insert(entity as *const Entity as usize, record);
+    attributes = 0;
+    let source = if matches!(kind, "HATCH" | "ARC_DIMENSION") {
+      extras.next().map(Source::Extra)
+    } else {
+      let metadata = match kind {
+        "MTEXT" => mtexts.next(),
+        "WIPEOUT" => wipeouts.next(),
+        _ => None,
+      };
+      while cursor < used.len() && used[cursor] {
+        cursor += 1;
       }
-    }
-  };
-  index_masks("", drawing.entities().collect());
-  for block in drawing.blocks() {
-    index_masks(&block.name, block.entities.iter().collect());
+      // dxf переназначает номера объектов внутри BLOCK. Там сохраняются порядок и тип.
+      let index = if key.is_empty() && entry.handle != 0 {
+        handles.get(&entry.handle).copied()
+      } else {
+        (cursor < entities.len()).then_some(cursor)
+      };
+      index.and_then(|i| {
+        let entity = entities[i];
+        let same_kind = entity_kind(&entity.specific) == kind
+          || (kind == "3DLINE" && matches!(entity.specific, EntityType::Line(_)));
+        if !same_kind || used[i] {
+          return None;
+        }
+        if let EntityType::Insert(insert) = &entity.specific {
+          attributes = insert.attributes().count();
+        }
+        used[i] = true;
+        Some(Source::Entity(
+          entity,
+          metadata.or_else(|| raw.entity_overrides.get(&entry.handle)),
+        ))
+      })
+    };
+    order.push(Ordered {
+      source: source.unwrap_or(Source::Missing(kind)),
+      entry: Some(entry),
+      handle: entry.handle,
+    });
   }
-  let mut builder = Builder {
-    drawing,
-    raw,
-    geometry: Vec::new(),
-    appearance: Appearance::default(),
-    unsupported: 0,
-    layer_ids: HashMap::new(),
-    mtexts,
-    wipeouts,
-    unsupported_types: HashMap::new(),
-    source_kinds: raw
-      .sequence
-      .values()
-      .flatten()
-      .filter(|(_, h)| *h != 0)
-      .map(|(k, h)| (*h, k.as_str()))
-      .collect(),
-    elevation_transform: Transform3::IDENTITY,
-    block_path: String::new(),
-    remaining_hatch_segments: DRAWING_HATCH_SEGMENT_LIMIT,
-  };
+  for (index, entity) in entities.into_iter().enumerate() {
+    if !used[index] {
+      order.push(Ordered {
+        source: Source::Entity(entity, None),
+        entry: None,
+        handle: entity.common.handle.0,
+      });
+    }
+  }
+  order
+}
+
+fn draw_order<'a>(raw: &RawDxf, mut entries: Vec<Ordered<'a>>) -> Vec<Source<'a>> {
+  if entries.iter().all(|e| e.handle != 0)
+    || entries
+      .iter()
+      .any(|e| raw.draw_order.contains_key(&e.handle))
+  {
+    // Нулевой ключ сортировки переносит объект в конец.
+    entries.sort_by_key(
+      |e| match raw.draw_order.get(&e.handle).copied().unwrap_or(e.handle) {
+        0 => u64::MAX,
+        value => value,
+      },
+    );
+  }
+  entries.into_iter().map(|entry| entry.source).collect()
+}
+
+pub fn extract_spaces(drawing: &Drawing, raw: &RawDxf) -> Vec<(String, SpaceContent)> {
+  let mut spaces = raw.spaces();
+  let mut roots = HashMap::<usize, Vec<Ordered>>::new();
+  let mut blocks = HashMap::new();
+  for block in drawing.blocks() {
+    let key = name_key(&block.name);
+    let contents = sources(raw, &key, block.entities.iter().collect());
+    if let Some(index) = spaces.block(&key) {
+      for ordered in contents {
+        let space = spaces.entity(ordered.entry, false, Some(index));
+        roots.entry(space).or_default().push(ordered);
+      }
+    } else {
+      // Внутренние объекты обычного блока принадлежат пространству его вставки.
+      blocks.insert(
+        key,
+        Block {
+          definition: block,
+          sources: draw_order(raw, contents),
+        },
+      );
+    }
+  }
+  for ordered in sources(raw, "", drawing.entities().collect()) {
+    let paper =
+      matches!(ordered.source, Source::Entity(entity, _) if entity.common.is_in_paper_space);
+    let index = spaces.entity(ordered.entry, paper, None);
+    roots.entry(index).or_default().push(ordered);
+  }
+  let mut layers = HashMap::new();
   for layer in drawing.layers() {
-    builder.layer(&layer.name);
-  }
-  if builder.appearance.layers.is_empty() {
-    builder.layer("0");
-  }
-  builder.appearance.source_counts = raw.counts.clone();
-  if raw.binary {
-    builder.appearance.warnings.push("Бинарный DXF: дополнительные сущности HATCH/ARC_DIMENSION и часть свойств слоёв не прочитаны. Для полного отображения сохраните ASCII DXF.".to_owned());
-  }
-  builder.contents(
-    "",
-    drawing.entities().collect(),
-    Transform2::IDENTITY,
-    None,
-    0,
-    true,
-  );
-  for (kind, count) in &builder.unsupported_types {
-    let source_count = raw.counts.get(kind).copied().unwrap_or(*count);
-    builder.appearance.warnings.push(format!("Не отображается {kind}: {count} экземпляров; в исходном DXF {source_count} записей, включая определения блоков."));
-  }
-  // Дополняем счётчик типами, которые библиотека DXF вообще не передаёт вызывающему коду.
-  for (kind, count) in &raw.counts {
-    if !matches!(
-      kind.as_str(),
-      "3DFACE"
-        | "3DSOLID"
-        | "ACAD_PROXY_ENTITY"
-        | "ARC"
-        | "ARCALIGNEDTEXT"
-        | "ATTDEF"
-        | "ATTRIB"
-        | "BODY"
-        | "CIRCLE"
-        | "DIMENSION"
-        | "ELLIPSE"
-        | "HELIX"
-        | "IMAGE"
-        | "INSERT"
-        | "LEADER"
-        | "LIGHT"
-        | "LINE"
-        | "3DLINE"
-        | "LWPOLYLINE"
-        | "MLINE"
-        | "MTEXT"
-        | "OLEFRAME"
-        | "OLE2FRAME"
-        | "POINT"
-        | "POLYLINE"
-        | "RAY"
-        | "REGION"
-        | "RTEXT"
-        | "SECTION"
-        | "SEQEND"
-        | "SHAPE"
-        | "SOLID"
-        | "SPLINE"
-        | "TEXT"
-        | "TOLERANCE"
-        | "TRACE"
-        | "DGNUNDERLAY"
-        | "DWFUNDERLAY"
-        | "PDFUNDERLAY"
-        | "VERTEX"
-        | "WIPEOUT"
-        | "XLINE"
-        | "HATCH"
-        | "ARC_DIMENSION"
-    ) {
-      builder.warning(&format!("Неподдерживаемый тип {kind}: {count}"));
-      builder.unsupported += count.saturating_sub(1);
+    let key = name_key(&layer.name);
+    if raw.layers.get(&key).and_then(|record| record.text(2)) == Some(&layer.name) {
+      layers.insert(key, layer);
+    } else {
+      layers.entry(key).or_insert(layer);
     }
   }
+  spaces.names.into_iter().enumerate().map(|(index, name)| {
+    let contents = draw_order(raw, roots.remove(&index).unwrap_or_default());
+    let mut builder = Builder {
+      drawing,
+      units: crate::geometry::LengthUnit::from_dxf_code(drawing.header.default_drawing_units as i16),
+      raw,
+      geometry: Vec::new(),
+      appearance: Appearance::default(),
+      unsupported: 0,
+      layer_ids: HashMap::new(),
+      layers: &layers,
+      blocks: &blocks,
+      unsupported_types: Default::default(),
+      block_path: String::new(),
+      remaining_hatch_segments: DRAWING_HATCH_SEGMENT_LIMIT,
+    };
+    for layer in drawing.layers() {
+      builder.layer(&layer.name);
+    }
+    if builder.appearance.layers.is_empty() {
+      builder.layer("0");
+    }
+    // Состав исходного файла учитывает и определения блоков, а потери — только их вставки.
+    builder.appearance.source_counts = raw.counts.clone();
+    if let Some(count) = spaces.conflicts.get(&index) {
+      builder.appearance.warnings.push(format!(
+        "Обнаружены противоречия в группах 330, 67 или 410 у {count} объектов. Пространство определено по блоку-владельцу. Проверьте вкладку «{name}»."
+      ));
+    }
+    if raw.binary {
+      builder.appearance.warnings.push("Бинарный DXF. Дополнительные объекты HATCH и ARC_DIMENSION и часть свойств слоёв не прочитаны. Для полного отображения сохраните ASCII DXF.".to_owned());
+    }
+    builder.contents(&contents, Transform3::IDENTITY, None, 0, true);
+    for (kind, count) in &builder.unsupported_types {
+      builder.appearance.warnings.push(format!("Не отображается {kind}. Пропущено объектов: {count}."));
+    }
+    (name, finish(builder))
+  }).collect()
+}
+
+#[cfg(test)]
+pub fn extract(drawing: &Drawing, raw: &RawDxf) -> (Vec<Primitive>, Appearance, usize) {
+  let (_, model) = extract_spaces(drawing, raw).remove(0);
+  (
+    model.primitives,
+    model.appearance,
+    model.unsupported_entities,
+  )
+}
+
+fn finish(mut builder: Builder<'_>) -> SpaceContent {
   for (primitive, style) in builder.geometry.iter().zip(&builder.appearance.styles) {
     builder
       .appearance
@@ -223,19 +305,42 @@ pub fn extract(drawing: &Drawing, raw: &RawDxf) -> (Vec<Primitive>, Appearance, 
   builder.appearance.display_geometry = Arc::new(crate::display_geometry::DisplayGeometry::new(
     &builder.geometry,
   ));
-  (builder.geometry, builder.appearance, builder.unsupported)
+  let mut bounds = Bounds::empty();
+  for value in builder
+    .appearance
+    .primitive_bounds
+    .iter()
+    .copied()
+    .chain(builder.appearance.texts.iter().map(|text| text.bounds))
+    .chain(builder.appearance.fills.iter().map(|fill| fill.bounds))
+    .chain(builder.appearance.masks.iter().map(|mask| mask.bounds))
+    .chain(
+      builder
+        .appearance
+        .pattern_hatches
+        .iter()
+        .map(|hatch| hatch.overview.bounds),
+    )
+  {
+    bounds.include_bounds(value);
+  }
+  SpaceContent {
+    primitives: builder.geometry,
+    appearance: builder.appearance,
+    unsupported_entities: builder.unsupported,
+    bounds,
+  }
 }
 
 struct Builder<'a> {
   remaining_hatch_segments: usize,
-  elevation_transform: Transform3,
   block_path: String,
   drawing: &'a Drawing,
+  units: crate::geometry::LengthUnit,
   raw: &'a RawDxf,
-  mtexts: HashMap<usize, &'a Record>,
-  wipeouts: HashMap<usize, &'a Record>,
-  source_kinds: HashMap<u64, &'a str>,
-  unsupported_types: HashMap<String, usize>,
+  blocks: &'a HashMap<String, Block<'a>>,
+  layers: &'a HashMap<String, &'a dxf::tables::Layer>,
+  unsupported_types: std::collections::BTreeMap<String, usize>,
   geometry: Vec<Primitive>,
   appearance: Appearance,
   unsupported: usize,
@@ -245,123 +350,41 @@ struct Builder<'a> {
 impl Builder<'_> {
   fn contents(
     &mut self,
-    name: &str,
-    entities: Vec<&Entity>,
-    transform: Transform2,
+    contents: &[Source<'_>],
+    transform: Transform3,
     parent: Option<&EntityStyle>,
     depth: usize,
     diagnostic: bool,
   ) {
-    let extras = self.raw.extras.get(name).map_or(&[][..], Vec::as_slice);
-    let handles: HashMap<_, _> = entities
-      .iter()
-      .enumerate()
-      .filter(|(_, e)| e.common.handle.0 != 0)
-      .map(|(i, e)| (e.common.handle.0, i))
-      .collect();
-    let mut used = vec![false; entities.len()];
-    let mut used_extras = vec![false; extras.len()];
-    let extra_handles: HashMap<_, _> = extras
-      .iter()
-      .enumerate()
-      .filter_map(|(i, r)| {
-        r.text(5)
-          .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
-          .filter(|h| *h != 0)
-          .map(|h| (h, i))
-      })
-      .collect();
-    let mut extra_cursor = 0;
-    let mut order = Vec::new();
-    let mut cursor = 0;
-    if let Some(sequence) = self.raw.sequence.get(name) {
-      for (kind, handle) in sequence {
-        if matches!(kind.as_str(), "HATCH" | "ARC_DIMENSION") {
-          let index = if *handle != 0 {
-            extra_handles.get(handle).copied()
-          } else {
-            while extra_cursor < used_extras.len() && used_extras[extra_cursor] {
-              extra_cursor += 1;
-            }
-            (extra_cursor < extras.len()).then_some(extra_cursor)
-          };
-          if let Some(index) = index
-            && !used_extras[index]
-          {
-            used_extras[index] = true;
-            order.push((true, index, *handle));
-          }
-        } else {
-          let index = if *handle != 0 {
-            handles.get(handle).copied()
-          } else {
-            while cursor < used.len() && used[cursor] {
-              cursor += 1;
-            }
-            (cursor < used.len()
-              && (entity_kind(&entities[cursor].specific) == kind
-                || (kind == "3DLINE" && matches!(entities[cursor].specific, EntityType::Line(_)))))
-            .then_some(cursor)
-          };
-          if let Some(index) = index
-            && !used[index]
-          {
-            used[index] = true;
-            order.push((false, index, *handle));
-          }
-        }
-      }
+    if depth > 12 {
+      self.warning("Превышена глубина вложенности блоков");
+      return;
     }
-    order.extend(
-      entities
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !used[*i])
-        .map(|(i, e)| (false, i, e.common.handle.0)),
-    );
-    order.extend(
-      extras
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !used_extras[*i])
-        .map(|(i, r)| {
-          (
-            true,
-            i,
-            r.text(5)
-              .and_then(|s| u64::from_str_radix(s.trim(), 16).ok())
-              .unwrap_or(0),
-          )
-        }),
-    );
-    if order.iter().all(|(_, _, h)| *h != 0)
-      || order
-        .iter()
-        .any(|(_, _, h)| self.raw.draw_order.contains_key(h))
-    {
-      // Нулевой sort handle означает перенос в конец, как в CAD-порядке отрисовки.
-      order.sort_by_key(|(_, _, handle)| {
-        match self.raw.draw_order.get(handle).copied().unwrap_or(*handle) {
-          0 => u64::MAX,
-          value => value,
+    for &source in contents {
+      match source {
+        Source::Entity(entity, metadata) => {
+          self.entity(entity, metadata, transform, parent, depth, diagnostic)
         }
-      });
-    }
-    for (extra, index, _) in order {
-      if extra {
-        self.extra(&extras[index], transform, parent, depth, diagnostic);
-      } else {
-        self.entity(entities[index], transform, parent, depth, diagnostic);
+        Source::Extra(record) => self.extra(record, transform, parent, depth, diagnostic),
+        Source::Missing(kind) => {
+          self.unsupported += 1;
+          *self.unsupported_types.entry(kind.to_owned()).or_default() += 1;
+        }
       }
     }
   }
 
   fn layer(&mut self, name: &str) -> usize {
-    if let Some(index) = self.layer_ids.get(name) {
+    let key = name_key(name);
+    if let Some(index) = self.layer_ids.get(&key) {
       return *index;
     }
-    let source = self.drawing.layers().find(|layer| layer.name == name);
-    let raw = self.raw.layers.get(name);
+    let source = self.layers.get(&key);
+    let raw = self.raw.layers.get(&key);
+    let name = raw
+      .and_then(|r| r.text(2))
+      .or_else(|| source.map(|layer| layer.name.as_str()))
+      .unwrap_or(name);
     let mut color = indexed_color(source.and_then(|layer| layer.color.index()).unwrap_or(7));
     let flags = raw.map_or(0, |layer| layer.integer(70, 0));
     let visible = flags & 1 == 0
@@ -382,13 +405,14 @@ impl Builder<'_> {
       locked: flags & 4 != 0,
       count: 0,
     });
-    self.layer_ids.insert(name.to_owned(), index);
+    self.layer_ids.insert(key, index);
     index
   }
 
   fn style(
     &mut self,
     common: &EntityCommon,
+    metadata: Option<&Record>,
     parent: Option<&EntityStyle>,
     diagnostic: bool,
   ) -> EntityStyle {
@@ -410,7 +434,7 @@ impl Builder<'_> {
       color = rgb(common.color_24_bit);
     }
     let mut transparency = common.transparency;
-    if let Some(raw) = self.raw.entity_overrides.get(&common.handle.0) {
+    if let Some(raw) = metadata {
       if raw.text(420).is_some() {
         color = rgb(raw.integer(420, 0));
       }
@@ -426,10 +450,7 @@ impl Builder<'_> {
       );
     }
     let layer_name = &self.appearance.layers[layer].name;
-    let source = self
-      .drawing
-      .layers()
-      .find(|entry| entry.name == *layer_name);
+    let source = self.layers.get(&name_key(layer_name));
     let type_name = if common.line_type_name.eq_ignore_ascii_case("BYLAYER") {
       source.map_or("CONTINUOUS", |entry| entry.line_type_name.as_str())
     } else {
@@ -481,7 +502,8 @@ impl Builder<'_> {
   fn entity(
     &mut self,
     entity: &Entity,
-    transform: Transform2,
+    metadata: Option<&Record>,
+    transform: Transform3,
     parent: Option<&EntityStyle>,
     depth: usize,
     diagnostic: bool,
@@ -490,7 +512,7 @@ impl Builder<'_> {
       self.warning("Превышена глубина вложенности блоков");
       return;
     }
-    let style = self.style(&entity.common, parent, diagnostic);
+    let style = self.style(&entity.common, metadata, parent, diagnostic);
     let elevation_style = style.clone();
     let starts = (
       self.geometry.len(),
@@ -500,11 +522,8 @@ impl Builder<'_> {
     );
     match &entity.specific {
       EntityType::Insert(insert) => {
-        if let Some(block) = self
-          .drawing
-          .blocks()
-          .find(|block| block.name == insert.name)
-        {
+        if let Some(source) = self.blocks.get(&name_key(&insert.name)) {
+          let block = source.definition;
           let rows = insert.row_count.max(1) as usize;
           let columns = insert.column_count.max(1) as usize;
           if rows * columns > 100_000 {
@@ -513,43 +532,23 @@ impl Builder<'_> {
           }
           for row in 0..rows {
             for column in 0..columns {
-              let shift = Transform2::insert(
-                Point::new(insert.location.x, insert.location.y),
-                Point::default(),
-                1.0,
-                1.0,
-                insert.rotation,
-              )
-              .apply(Point::new(
-                column as f64 * insert.column_spacing,
-                row as f64 * insert.row_spacing,
-              ));
-              let local = Transform2::insert(
-                shift,
-                Point::new(block.base_point.x, block.base_point.y),
-                insert.x_scale_factor,
-                insert.y_scale_factor,
-                insert.rotation,
-              );
-              let combined = transform
-                .then(Transform2::ocs(
-                  &insert.extrusion_direction,
-                  insert.location.z,
-                ))
-                .then(local);
-              let previous_transform = self.elevation_transform;
-              self.elevation_transform =
-                previous_transform.then(Transform3::insert(insert, &block.base_point, row, column));
+              let combined =
+                transform.then(Transform3::insert(insert, &block.base_point, row, column));
               let previous_path = self.block_path.clone();
               self.block_path = format!(
                 "{previous_path}/{}#{:X}[{},{}]",
-                insert.name,
+                block.name,
                 entity.common.handle.0,
                 row + 1,
                 column + 1
               );
-              self.block(&insert.name, combined, &style, depth + 1, diagnostic);
-              self.elevation_transform = previous_transform;
+              self.contents(
+                &source.sources,
+                combined,
+                Some(&style),
+                depth + 1,
+                diagnostic,
+              );
               self.block_path = previous_path;
             }
           }
@@ -561,6 +560,7 @@ impl Builder<'_> {
                 common,
                 specific: EntityType::Attribute(attribute.clone()),
               },
+              None,
               transform,
               parent,
               depth + 1,
@@ -573,11 +573,7 @@ impl Builder<'_> {
       }
       EntityType::MText(text) => {
         let content = text.extended_text.join("") + &text.text;
-        let raw_text = self
-          .mtexts
-          .get(&(entity as *const Entity as usize))
-          .copied()
-          .or_else(|| self.raw.entity_overrides.get(&entity.common.handle.0));
+        let raw_text = metadata;
         let raw_direction = raw_text
           .and_then(|raw| {
             raw
@@ -611,7 +607,7 @@ impl Builder<'_> {
           text.line_spacing_factor as f32,
           &text.text_style_name,
           text.text_style_name.starts_with("DWG_PROXY_BASELINE_"),
-          transform,
+          transform.plane(text.insertion_point.z),
           style,
         );
       }
@@ -645,7 +641,7 @@ impl Builder<'_> {
           1.0,
           &text.text_style_name,
           vertical == 0 && horizontal != 4,
-          transform.then(Transform2::ocs(&text.normal, text.location.z)),
+          transform.in_ocs(&text.normal).plane(location.z),
           style,
         );
       }
@@ -662,7 +658,7 @@ impl Builder<'_> {
             1.0,
             &text.text_style_name,
             true,
-            transform.then(Transform2::ocs(&text.normal, text.location.z)),
+            transform.in_ocs(&text.normal).plane(text.location.z),
             style,
           );
         }
@@ -680,7 +676,7 @@ impl Builder<'_> {
             1.0,
             &text.text_style_name,
             true,
-            transform.then(Transform2::ocs(&text.normal, text.location.z)),
+            transform.in_ocs(&text.normal).plane(text.location.z),
             style,
           );
         }
@@ -706,7 +702,7 @@ impl Builder<'_> {
         let points: Vec<_> = leader
           .vertices
           .iter()
-          .map(|point| transform.apply(Point::new(point.x, point.y)))
+          .map(|point| transform.xy(point))
           .collect();
         if points.len() >= 2 {
           if leader.use_arrowheads {
@@ -743,35 +739,29 @@ impl Builder<'_> {
         }
       }
       EntityType::Wipeout(mask) => {
-        let raw = self
-          .wipeouts
-          .get(&(entity as *const Entity as usize))
-          .copied();
-        self.mask(mask, raw, transform, style);
+        self.mask(mask, metadata, transform, style);
       }
       EntityType::Solid(solid) => {
-        let combined = transform.then(Transform2::ocs(
-          &solid.extrusion_direction,
-          solid.first_corner.z,
-        ));
+        let combined = transform.in_ocs(&solid.extrusion_direction);
         let vertices = [
           &solid.first_corner,
           &solid.second_corner,
           &solid.fourth_corner,
           &solid.third_corner,
         ]
-        .map(|p| combined.apply(Point::new(p.x, p.y)))
+        .map(|p| combined.xy(p))
         .to_vec();
         self.fill(vertices, vec![0, 1, 2, 0, 2, 3], style);
       }
       EntityType::Trace(trace) => {
+        let combined = transform.in_ocs(&trace.extrusion_direction);
         let vertices = [
           &trace.first_corner,
           &trace.second_corner,
           &trace.fourth_corner,
           &trace.third_corner,
         ]
-        .map(|p| transform.apply(Point::new(p.x, p.y)))
+        .map(|p| combined.xy(p))
         .to_vec();
         self.fill(vertices, vec![0, 1, 2, 0, 2, 3], style);
       }
@@ -779,10 +769,9 @@ impl Builder<'_> {
         let start = self.geometry.len();
         let before_unsupported = self.unsupported;
         append_entity(
-          self.drawing,
           entity,
           transform,
-          depth,
+          self.units,
           &mut self.geometry,
           &mut self.unsupported,
         );
@@ -802,12 +791,11 @@ impl Builder<'_> {
         {
           self.appearance.source_curves.insert(start, source);
         }
+        if self.geometry.len() == start && self.unsupported == before_unsupported {
+          self.unsupported += 1;
+        }
         if self.unsupported > before_unsupported {
-          let kind = self
-            .source_kinds
-            .get(&entity.common.handle.0)
-            .copied()
-            .unwrap_or_else(|| entity_kind(&entity.specific));
+          let kind = entity_kind(&entity.specific);
           *self.unsupported_types.entry(kind.to_owned()).or_default() +=
             self.unsupported - before_unsupported;
         }
@@ -816,7 +804,7 @@ impl Builder<'_> {
     if diagnostic && let Some(kind) = crate::elevation::entity_name(entity) {
       self.record_elevation(
         format!("{kind} #{:X}{}", entity.common.handle.0, self.block_path),
-        crate::elevation::entity_range(entity, self.elevation_transform),
+        crate::elevation::entity_range(entity, transform),
         elevation_style,
         starts,
       );
@@ -869,24 +857,13 @@ impl Builder<'_> {
   fn block(
     &mut self,
     name: &str,
-    transform: Transform2,
+    transform: Transform3,
     style: &EntityStyle,
     depth: usize,
     diagnostic: bool,
   ) {
-    if depth > 12 {
-      self.warning("Превышена глубина вложенности блоков");
-      return;
-    }
-    if let Some(block) = self.drawing.blocks().find(|block| block.name == name) {
-      self.contents(
-        name,
-        block.entities.iter().collect(),
-        transform,
-        Some(style),
-        depth,
-        diagnostic,
-      );
+    if let Some(block) = self.blocks.get(&name_key(name)) {
+      self.contents(&block.sources, transform, Some(style), depth, diagnostic);
     } else {
       self.warning(&format!("Отсутствует блок {}", name));
     }
@@ -895,7 +872,7 @@ impl Builder<'_> {
   fn dimension(
     &mut self,
     dimension: &dxf::entities::DimensionBase,
-    transform: Transform2,
+    transform: Transform3,
     style: &EntityStyle,
     depth: usize,
   ) {
@@ -936,9 +913,7 @@ impl Builder<'_> {
     let font = crate::cad_text::fonts::CadFont::from_name(font_file)
       .or_else(|| crate::cad_text::fonts::CadFont::from_name(text_style));
     if font.is_none() {
-      let warning = format!(
-        "Шрифт «{font_file}» (стиль «{text_style}») заменён на резервный; форма и ширина букв могут отличаться от CAD. SHX пока не поддерживается."
-      );
+      let warning = font_warning(font_file, text_style);
       if !self.appearance.warnings.contains(&warning) {
         self.appearance.warnings.push(warning);
       }
@@ -1005,13 +980,13 @@ impl Builder<'_> {
     &mut self,
     mask: &dxf::entities::Wipeout,
     raw: Option<&Record>,
-    _transform: Transform2,
+    transform: Transform3,
     style: EntityStyle,
   ) {
     if mask.display_options_flags & 1 == 0 {
       return;
     }
-    let result = decode_mask(mask, raw, self.elevation_transform);
+    let result = decode_mask(mask, raw, transform);
     match result {
       Ok((vertices, indices)) => {
         if let Some(bounds) = Bounds::from_points(vertices.iter().copied()) {
@@ -1049,7 +1024,7 @@ impl Builder<'_> {
   fn extra(
     &mut self,
     record: &Record,
-    transform: Transform2,
+    transform: Transform3,
     parent: Option<&EntityStyle>,
     depth: usize,
     diagnostic: bool,
@@ -1067,7 +1042,7 @@ impl Builder<'_> {
     };
     common.color_24_bit = record.integer(420, 0);
     common.transparency = record.integer(440, 0);
-    let mut style = self.style(&common, parent, false);
+    let mut style = self.style(&common, Some(record), parent, false);
     if record.text(420).is_some() && record.integer(420, 0) == 0 {
       style.color = Color32::from_rgba_unmultiplied(0, 0, 0, style.color.a());
     }
@@ -1089,32 +1064,23 @@ impl Builder<'_> {
           self.appearance.pattern_hatches.len(),
         );
         let elevation_style = style.clone();
-        let elevation_transform =
-          self
-            .elevation_transform
-            .then(Transform3::ocs(&dxf::Vector::new(
-              record.number(210, 0.0),
-              record.number(220, 0.0),
-              record.number(230, 1.0),
-            )));
+        let elevation_transform = transform.in_ocs(&dxf::Vector::new(
+          record.number(210, 0.0),
+          record.number(220, 0.0),
+          record.number(230, 1.0),
+        ));
+        let height = record.number(30, 0.0);
         let mut elevation = ZRange::values(
           hatch
             .loops
             .iter()
             .flatten()
-            .map(|p| elevation_transform.z(&dxf::Point::new(p.x, p.y, record.number(30, 0.0)))),
+            .map(|p| elevation_transform.z(&dxf::Point::new(p.x, p.y, height))),
         );
         if let Some(range) = &mut elevation {
           range.approximate = range.max - range.min > 1e-9;
         }
-        let combined = transform.then(Transform2::ocs(
-          &dxf::Vector::new(
-            record.number(210, 0.0),
-            record.number(220, 0.0),
-            record.number(230, 1.0),
-          ),
-          record.number(30, 0.0),
-        ));
+        let combined = elevation_transform.plane(height);
         if hatch.solid {
           match hatch.triangulate() {
             Ok((points, indices)) => self.fill(
@@ -1768,9 +1734,10 @@ mod tests {
   #[test]
   fn text_style_resolves_font_file_and_reports_shx_fallback() {
     let source = concat!(
-      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nSTYLE\n70\n1\n0\nSTYLE\n2\nDimensions\n3\nOpenSansCondensed-Light.ttf\n0\nENDTAB\n0\nENDSEC\n",
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nSTYLE\n70\n2\n0\nSTYLE\n2\nDimensions\n3\nOpenSansCondensed-Light.ttf\n",
+      "0\nSTYLE\n2\nHeadings\n3\ncustom.shx\n0\nENDTAB\n0\nENDSEC\n",
       "0\nSECTION\n2\nENTITIES\n0\nMTEXT\n40\n2.5\n7\nDimensions\n1\n36\n",
-      "0\nTEXT\n40\n2\n1\nCaption\n0\nENDSEC\n0\nEOF\n"
+      "0\nTEXT\n40\n2\n7\nHeadings\n1\nCaption\n0\nENDSEC\n0\nEOF\n"
     );
     let drawing = Drawing::load(&mut std::io::Cursor::new(source.as_bytes())).unwrap();
     let (_, appearance, missing) = extract(&drawing, &RawDxf::parse(source));
@@ -1779,12 +1746,13 @@ mod tests {
       appearance.texts[0].font,
       crate::cad_text::fonts::CadFont::CondensedLight
     );
-    assert!(
-      appearance
-        .warnings
-        .iter()
-        .any(|warning| warning.contains("SHX"))
+    assert_eq!(
+      appearance.warnings,
+      [font_warning("custom.shx", "Headings")]
     );
+    assert!(appearance.warnings[0].contains("SHX"));
+    assert!(!font_warning("missing.ttf", "Title").contains("SHX"));
+    assert!(font_warning("", "Title").contains("не указан шрифт"));
   }
 
   #[test]

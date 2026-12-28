@@ -1,6 +1,6 @@
 use std::sync::{
   Arc,
-  atomic::{AtomicUsize, Ordering},
+  atomic::{AtomicBool, AtomicUsize, Ordering},
   mpsc::{self, Receiver, TryRecvError},
 };
 
@@ -8,8 +8,8 @@ use eframe::egui;
 
 use crate::{
   cad_scene::Appearance,
-  diagnostics::{DiagnosticReport, analyze},
-  geometry::DrawingItem,
+  diagnostics::{CheckOptions, DiagnosticReport, analyze_scoped, area::restrict_area},
+  geometry::{Bounds, DrawingItem},
 };
 
 type CheckResult = Result<Vec<DiagnosticReport>, String>;
@@ -17,16 +17,89 @@ type CheckResult = Result<Vec<DiagnosticReport>, String>;
 #[derive(Default)]
 pub struct CheckJob {
   requested: bool,
+  options: CheckOptions,
+  visible: Option<std::collections::HashSet<usize>>,
+  sources: Vec<CheckSource>,
   result: Option<Receiver<CheckResult>>,
+  cancelled: Arc<AtomicBool>,
   completed: Arc<AtomicUsize>,
   total: usize,
+}
+
+// Сравниваем состояние в начале и при получении результата, не в каждом кадре.
+#[derive(PartialEq)]
+struct CheckSource {
+  path: std::path::PathBuf,
+  name: String,
+  space_index: usize,
+  space_name: Option<String>,
+  count: usize,
+  unsupported: usize,
+  unit_factor: f64,
+  known_units: bool,
+  visible: bool,
+  bounds: Bounds,
+  layers: Vec<bool>,
+  styles: Vec<bool>,
+  placement: Option<[crate::geometry::Point; 4]>,
+}
+
+impl CheckSource {
+  fn capture(item: &DrawingItem, area: Option<Bounds>) -> Self {
+    let spaces = &item.appearance.spaces;
+    Self {
+      path: item.path.clone(),
+      name: item.name.clone(),
+      space_index: spaces.active,
+      space_name: spaces
+        .items
+        .get(spaces.active)
+        .map(|space| space.name.clone()),
+      count: item.primitives.len(),
+      unsupported: item.unsupported_entities,
+      unit_factor: item.units.factor(),
+      known_units: item.units.is_known(),
+      visible: item.is_visible(),
+      bounds: item.bounds,
+      layers: item
+        .appearance
+        .layers
+        .iter()
+        .map(|layer| layer.visible)
+        .collect(),
+      styles: item
+        .appearance
+        .styles
+        .iter()
+        .map(|style| style.visible && style.diagnostic)
+        .collect(),
+      placement: area.map(|bounds| bounds.corners().map(|point| item.local_point(point))),
+    }
+  }
 }
 
 impl CheckJob {
   pub fn request(&mut self) {
     if !self.is_busy() {
+      self.options = CheckOptions::default();
+      self.visible = None;
       self.requested = true;
     }
+  }
+
+  pub fn request_for(&mut self, options: CheckOptions, visible: impl IntoIterator<Item = usize>) {
+    self.options = options;
+    self.visible = Some(visible.into_iter().collect());
+    // До завершения текущего файла храним только последний запрос.
+    self.cancelled.store(true, Ordering::Relaxed);
+    self.requested = true;
+  }
+
+  pub fn cancel(&mut self) {
+    self.cancelled.store(true, Ordering::Relaxed);
+    self.requested = false;
+    self.result = None;
+    self.sources.clear();
   }
 
   pub fn is_busy(&self) -> bool {
@@ -34,6 +107,7 @@ impl CheckJob {
   }
 
   pub fn poll(&mut self, context: &egui::Context, items: &[DrawingItem]) -> Option<CheckResult> {
+    let options = self.options;
     if let Some(receiver) = &self.result {
       let result = match receiver.try_recv() {
         Ok(result) => result,
@@ -41,19 +115,46 @@ impl CheckJob {
         Err(TryRecvError::Disconnected) => Err("Проверка чертежа неожиданно завершилась.".into()),
       };
       self.result = None;
-      return Some(result);
+      let sources = std::mem::take(&mut self.sources);
+      if !self.requested
+        && sources.into_iter().eq(
+          items
+            .iter()
+            .map(|item| CheckSource::capture(item, options.area)),
+        )
+      {
+        return Some(result);
+      }
+      // Слой, источник или профиль изменился до завершения проверки.
+      // Устаревший отчёт не должен появляться даже на один кадр.
+      self.requested = true;
     }
     if !self.requested {
       return None;
     }
     self.requested = false;
-    self.total = items.len();
-    self.completed.store(0, Ordering::Relaxed);
+    self.sources = items
+      .iter()
+      .map(|item| CheckSource::capture(item, options.area))
+      .collect();
     let snapshots: Vec<_> = items
       .iter()
-      .map(|item| item.is_visible().then(|| snapshot(item)))
+      .enumerate()
+      .map(|(index, item)| {
+        let selected = item.is_visible()
+          && options.file.is_none_or(|i| i == index)
+          && self.visible.as_ref().is_none_or(|set| set.contains(&index))
+          && options
+            .area
+            .is_none_or(|area| crate::spatial::intersects(area, item.placed_bounds()));
+        selected.then(|| snapshot(item))
+      })
       .collect();
+    self.total = snapshots.iter().flatten().count();
+    self.completed = Arc::default();
+    self.cancelled = Arc::default();
     let completed = self.completed.clone();
+    let cancelled = self.cancelled.clone();
     let wake = context.clone();
     let (sender, receiver) = mpsc::channel();
     match std::thread::Builder::new()
@@ -61,9 +162,17 @@ impl CheckJob {
       .spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
           snapshots
-            .iter()
+            .into_iter()
+            .take_while(|_| !cancelled.load(Ordering::Relaxed))
             .map(|item| {
-              let report = item.as_ref().map(analyze).unwrap_or_default();
+              let Some(mut item) = item else {
+                return DiagnosticReport::skipped();
+              };
+              let outside = options
+                .area
+                .map(|area| restrict_area(&mut item, area))
+                .unwrap_or_default();
+              let report = analyze_scoped(&item, options, &outside);
               completed.fetch_add(1, Ordering::Relaxed);
               wake.request_repaint();
               report
@@ -129,6 +238,7 @@ fn snapshot(item: &DrawingItem) -> DrawingItem {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::diagnostics::analyze;
 
   #[test]
   fn background_check_returns_the_same_findings_and_cannot_start_twice() {
@@ -169,5 +279,131 @@ mod tests {
     };
     assert!(job.poll(&egui::Context::default(), &[]).unwrap().is_err());
     assert!(!job.is_busy());
+  }
+
+  fn finish(job: &mut CheckJob, items: &[DrawingItem]) -> Vec<DiagnosticReport> {
+    let context = egui::Context::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+      if let Some(result) = job.poll(&context, items) {
+        return result.unwrap();
+      }
+      assert!(std::time::Instant::now() < deadline);
+      std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+  }
+
+  #[test]
+  fn a_late_report_from_hidden_layers_is_never_published() {
+    let mut items = [crate::diagnostics_tests::problem_areas()];
+    let mut job = CheckJob::default();
+    job.request();
+    assert!(job.poll(&egui::Context::default(), &items).is_none());
+    for layer in &mut items[0].appearance.layers {
+      layer.visible = false;
+    }
+    let reports = finish(&mut job, &items);
+    assert_eq!(reports[0].findings.len(), analyze(&items[0]).findings.len());
+    assert_eq!(reports[0].elevation.checked, 0);
+  }
+
+  #[test]
+  fn a_late_report_cannot_cross_spaces_with_equal_counts_and_bounds() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spaces.dxf");
+    std::fs::write(
+      &path,
+      concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n10\n0\n20\n0\n11\n100\n21\n100\n",
+        "0\nLINE\n67\n1\n410\nLayout1\n10\n0\n20\n100\n11\n100\n21\n0\n",
+        "0\nENDSEC\n0\nEOF\n",
+      ),
+    )
+    .unwrap();
+    let mut items = [crate::dxf_import::load_dxf(&path).unwrap()];
+    let model_bounds = items[0].bounds;
+    let mut job = CheckJob::default();
+    job.request();
+    assert!(job.poll(&egui::Context::default(), &items).is_none());
+    crate::cad_scene::select_space(&mut items[0], 1).unwrap();
+    assert_eq!(items[0].bounds, model_bounds);
+    assert_eq!(items[0].primitives.len(), 1);
+    let reports = finish(&mut job, &items);
+    assert!(matches!(
+      reports[0].findings[0].marker,
+      crate::diagnostics::Marker::Point(p) if p == crate::geometry::Point::new(0., 100.)
+    ));
+  }
+
+  #[test]
+  fn changing_units_replaces_late_results_even_if_the_factor_is_one() {
+    let mut items = [crate::diagnostics_tests::problem_areas()];
+    let mut job = CheckJob::default();
+    for code in [0, 1] {
+      job.request();
+      assert!(job.poll(&egui::Context::default(), &items).is_none());
+      items[0].units = crate::geometry::LengthUnit::from_dxf_code(code);
+      let reports = finish(&mut job, &items);
+      assert_eq!(
+        format!("{:?}", reports[0]),
+        format!("{:?}", analyze(&items[0]))
+      );
+    }
+  }
+
+  #[test]
+  fn latest_file_and_profile_replace_a_queued_report_without_resetting_the_filter() {
+    use crate::diagnostics::{CheckProfile, DiagnosticsState, IssueKind, Severity};
+    let items = [
+      crate::diagnostics_tests::problem_areas(),
+      crate::diagnostics_tests::problem_areas(),
+    ];
+    let mut state = DiagnosticsState::default();
+    state.toggle(&items);
+    state.select(0, 0);
+    let mut job = CheckJob::default();
+    job.request_for(CheckOptions::default(), 0..2);
+    assert!(job.poll(&egui::Context::default(), &items).is_none());
+    state.options.profile = CheckProfile::Plan;
+    state.options.file = Some(1);
+    state.invalidate();
+    job.request_for(state.options, 0..2);
+    state.set_filter(Some(IssueKind::OpenContour));
+    assert!(state.take_focus_request().is_none());
+    state.reports = finish(&mut job, &items);
+    assert_eq!(state.reports.len(), 2);
+    assert!(state.reports[0].skipped);
+    let report = &state.reports[1];
+    assert!(!report.skipped);
+    assert_eq!(report.profile, CheckProfile::Plan);
+    assert_eq!(
+      IssueKind::OpenContour.severity(report.profile),
+      Severity::Note
+    );
+    assert_eq!(report.findings.len(), analyze(&items[1]).findings.len());
+    assert_eq!(
+      state.navigation_position(),
+      (0, report.count(IssueKind::OpenContour))
+    );
+    assert!(state.navigate(true));
+    assert_eq!(state.selected.unwrap().item, 1);
+    job.request_for(state.options, [0]);
+    assert!(finish(&mut job, &items).iter().all(|r| r.skipped));
+  }
+
+  #[test]
+  fn cancelling_drops_old_results_and_allows_a_new_job() {
+    let items = [crate::diagnostics_tests::problem_areas()];
+    let mut job = CheckJob::default();
+    let context = egui::Context::default();
+    job.request();
+    assert!(job.poll(&context, &items).is_none());
+    job.cancel();
+    assert!(!job.is_busy());
+    assert!(job.poll(&context, &items).is_none());
+    job.request_for(CheckOptions::default(), []);
+    assert!(finish(&mut job, &items)[0].skipped);
   }
 }
