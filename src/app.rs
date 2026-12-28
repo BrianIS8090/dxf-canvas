@@ -1342,7 +1342,7 @@ mod tests {
       for shape in output.shapes {
         match shape.shape {
           egui::Shape::Mesh(mesh) => {
-            for triangle in mesh.indices.chunks_exact(3) {
+            for triangle in mesh.indices.as_chunks::<3>().0 {
               for i in 0..3 {
                 let vertex = |j| mesh.vertices[triangle[j] as usize].pos;
                 edge(vertex(i), vertex((i + 1) % 3));

@@ -336,7 +336,7 @@ fn paint_fill(
     let points: Vec<_> = fill.vertices.iter().map(project).collect();
     let mut polygon = Vec::with_capacity(8);
     let mut buffer = Vec::with_capacity(8);
-    for triangle in fill.indices.chunks_exact(3) {
+    for triangle in fill.indices.as_chunks::<3>().0 {
       polygon.clear();
       polygon.extend(triangle.iter().map(|&i| points[i as usize]));
       clip_polygon(&mut polygon, &mut buffer, clip.expand(1.0));
@@ -1067,7 +1067,7 @@ mod tests {
     let mut area = 0.0;
     for shape in output.shapes {
       if let egui::Shape::Mesh(mesh) = shape.shape {
-        for face in mesh.indices.chunks_exact(3) {
+        for face in mesh.indices.as_chunks::<3>().0 {
           let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[face[i] as usize].pos);
           for p in [a, b, c] {
             assert!(rect.expand(1.0).contains(p));
