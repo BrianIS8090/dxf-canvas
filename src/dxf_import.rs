@@ -908,6 +908,9 @@ const fn point(x: f64, y: f64) -> Point {
 }
 
 #[cfg(test)]
+mod projection_tests;
+
+#[cfg(test)]
 mod tests {
   use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1059,6 +1062,37 @@ mod tests {
     "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n5\n10\n0\n20\n5\n",
     "97\n0\n75\n0\n76\n1\n98\n0\n",
   );
+
+  #[test]
+  fn elevation_hatch_text_and_polyline_share_the_same_inclined_plane() {
+    let definitions = format!(
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPlate\n70\n0\n10\n0\n20\n0\n30\n0\n\
+       0\nHATCH\n5\nB1\n30\n50\n{FILL}\
+       0\nLWPOLYLINE\n5\nB2\n90\n4\n70\n1\n38\n50\n\
+       10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n5\n10\n0\n20\n5\n\
+       0\nTEXT\n5\nB3\n10\n0\n20\n0\n30\n50\n40\n2\n1\nTest\n\
+       0\nENDBLK\n0\nENDSEC\n"
+    );
+    let item = sample(
+      &definitions,
+      "0\nINSERT\n2\nPlate\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0.6\n230\n0.8\n",
+      "",
+    )
+    .unwrap();
+    assert_eq!(item.unsupported_entities, 0);
+    let fill = &item.appearance.fills[0];
+    assert_eq!(fill.bounds.min, point(-10.0, 26.0));
+    assert_eq!(fill.bounds.max, point(0.0, 30.0));
+    assert_eq!(item.primitives[0].bounds(), Some(fill.bounds));
+    assert_eq!(item.appearance.texts[0].origin, point(0.0, 30.0));
+    let nodes = &item.appearance.source_curves[&0].nodes;
+    assert_eq!(nodes.len(), 4);
+    assert!(nodes.iter().all(|(p, _)| fill.vertices.contains(p)));
+    for object in &item.appearance.elevations[..2] {
+      let z = object.range.unwrap();
+      assert_eq!((z.min, z.max), (40.0, 43.0));
+    }
+  }
 
   #[test]
   fn shared_owner_reuses_the_layout_name_even_if_the_first_record_has_no_title() {

@@ -1,0 +1,370 @@
+use std::f64::consts::{PI, TAU};
+
+use dxf::{
+  Block, Point as Point3, Vector,
+  entities::{Arc, Circle, Ellipse, Insert, Line},
+  enums::{AcadVersion, Units},
+};
+
+use super::*;
+use crate::{
+  diagnostics::{IssueKind, analyze},
+  planar::distance,
+  region::{measure_contour, measure_region},
+};
+
+fn imported(entities: Vec<EntityType>, insert: Option<Insert>, units: Units) -> DrawingItem {
+  let mut drawing = Drawing::new();
+  drawing.header.version = AcadVersion::R2000;
+  drawing.header.default_drawing_units = units;
+  if let Some(insert) = insert {
+    drawing.add_block(Block {
+      name: insert.name.clone(),
+      entities: entities.into_iter().map(Entity::new).collect(),
+      ..Default::default()
+    });
+    drawing.add_entity(Entity::new(EntityType::Insert(insert)));
+  } else {
+    for entity in entities {
+      drawing.add_entity(Entity::new(entity));
+    }
+  }
+  let folder = tempfile::tempdir().unwrap();
+  let path = folder.path().join("projection.dxf");
+  drawing.save_file(&path).unwrap();
+  load_dxf(&path).unwrap()
+}
+
+fn tilted() -> Insert {
+  Insert {
+    name: "Slope".into(),
+    extrusion_direction: Vector::new(0.0, 0.6, 0.8),
+    ..Default::default()
+  }
+}
+
+fn ellipse(major: f64, ratio: f64, end: f64) -> EntityType {
+  EntityType::Ellipse(Ellipse {
+    major_axis: Vector::new(major, 0.0, 0.0),
+    minor_axis_ratio: ratio,
+    end_parameter: end,
+    ..Default::default()
+  })
+}
+
+fn path(item: &DrawingItem, index: usize) -> (&[Point], &[MeasureCurve]) {
+  let Primitive::Path { points, curves, .. } = &item.primitives[index] else {
+    panic!("Ожидался контур");
+  };
+  (points, curves)
+}
+
+fn near(a: Point, b: Point) {
+  assert!(distance(a, b) < 1e-8, "{a:?} вместо {b:?}");
+}
+
+fn assert_tilted_lines(item: &DrawingItem) {
+  for (index, y, z) in [(0, 0.0, 0.0), (1, 30.0, 40.0)] {
+    let (points, curves) = path(item, index);
+    let [MeasureCurve::Line { start, end }] = curves else {
+      panic!("Ожидалась прямая");
+    };
+    near(*start, point(0.0, y));
+    near(*end, point(-100.0, y));
+    assert_eq!(points, [*start, *end]);
+    let object = &item.appearance.elevations[index];
+    near(object.bounds.center(), point(-50.0, y));
+    let range = object.range.unwrap();
+    assert_eq!((range.min, range.max), (z, z));
+  }
+  assert_eq!(analyze(item).count(IssueKind::Duplicate), 0);
+}
+
+#[test]
+fn elevation_tilted_insert_separates_parallel_lines_in_projection() {
+  let lines = [0.0, 50.0].map(|z| {
+    EntityType::Line(Line::new(
+      Point3::new(0.0, 0.0, z),
+      Point3::new(100.0, 0.0, z),
+    ))
+  });
+  assert_tilted_lines(&imported(lines.into(), Some(tilted()), Units::Millimeters));
+}
+
+#[test]
+fn elevation_nested_tilts_keep_block_origin_array_rotation_and_mirrored_arc() {
+  let mut drawing = Drawing::new();
+  drawing.add_block(Block {
+    name: "Inner".into(),
+    base_point: Point3::new(2.0, 3.0, 4.0),
+    entities: vec![Entity::new(EntityType::Arc(Arc {
+      center: Point3::new(3.0, 4.0, 6.0),
+      radius: 2.0,
+      start_angle: 0.0,
+      end_angle: 90.0,
+      ..Default::default()
+    }))],
+    ..Default::default()
+  });
+  drawing.add_block(Block {
+    name: "Slope".into(),
+    entities: vec![Entity::new(EntityType::Insert(Insert {
+      name: "Inner".into(),
+      location: Point3::new(10.0, 20.0, 30.0),
+      rotation: 90.0,
+      x_scale_factor: -2.0,
+      y_scale_factor: 2.0,
+      z_scale_factor: -4.0,
+      row_count: 2,
+      row_spacing: 5.0,
+      column_count: 2,
+      column_spacing: 7.0,
+      ..tilted()
+    }))],
+    ..Default::default()
+  });
+  drawing.add_entity(Entity::new(EntityType::Insert(tilted())));
+  let (geometry, scene, unsupported) = crate::dxf_scene::extract(&drawing, &Default::default());
+  assert_eq!((geometry.len(), unsupported), (4, 0));
+  // Два одинаковых наклона вокруг оси X здесь взаимно компенсируются.
+  for (index, primitive) in geometry.iter().enumerate() {
+    let x = 8.0 - (index / 2) as f64 * 5.0;
+    let y = 18.0 + (index % 2) as f64 * 7.0;
+    let Primitive::Path { curves, points, .. } = primitive else {
+      panic!()
+    };
+    let [MeasureCurve::Round(arc)] = curves.as_slice() else {
+      panic!("После компенсации наклона должна остаться точная дуга");
+    };
+    near(arc.center, point(x, y));
+    assert!(!arc.approximate);
+    assert!((arc.radius - 4.0).abs() < 1e-9);
+    assert!((arc.sweep + PI / 2.0).abs() < 1e-9);
+    near(points[0], point(x, y - 4.0));
+    near(*points.last().unwrap(), point(x - 4.0, y));
+    near(scene.source_curves[&index].nodes[2].0, arc.center);
+    let z = scene.elevations[index].range.unwrap();
+    assert!((z.min - 22.0).abs() < 1e-9 && (z.max - 22.0).abs() < 1e-9);
+  }
+}
+
+#[test]
+fn elevation_projected_circle_and_spatial_ellipse_use_their_own_centers_and_axes() {
+  let item = imported(
+    vec![
+      EntityType::Circle(Circle {
+        center: Point3::new(10.0, 0.0, 50.0),
+        radius: 5.0,
+        ..Default::default()
+      }),
+      EntityType::Ellipse(Ellipse {
+        center: Point3::new(30.0, 0.0, 50.0),
+        major_axis: Vector::new(0.0, 0.0, 10.0),
+        normal: Vector::new(0.0, 1.0, 0.0),
+        minor_axis_ratio: 0.5,
+        ..Default::default()
+      }),
+    ],
+    Some(tilted()),
+    Units::Millimeters,
+  );
+  let (circle, curves) = path(&item, 0);
+  assert!(matches!(
+    curves,
+    [MeasureCurve::Polyline { closed: true, .. }]
+  ));
+  near(circle[0], point(-15.0, 30.0));
+  near(
+    item.appearance.source_curves[&0].nodes[0].0,
+    point(-10.0, 30.0),
+  );
+  let (ellipse, _) = path(&item, 1);
+  near(ellipse[0], point(-30.0, 36.0));
+  near(ellipse[ellipse.len() / 4], point(-35.0, 30.0));
+  near(
+    item.appearance.source_curves[&1].nodes[2].0,
+    point(-30.0, 30.0),
+  );
+  let z = item.appearance.elevations[1].range.unwrap();
+  assert_eq!((z.min, z.max), (32.0, 48.0));
+}
+
+fn assert_open_ellipse(item: &DrawingItem, index: usize, gap: f64, center: Point) {
+  let (points, curves) = path(item, index);
+  let actual = distance(points[0], *points.last().unwrap()) * item.units.factor();
+  assert!(
+    (actual - gap).abs() < 1e-7,
+    "Зазор {actual} мм вместо {gap} мм"
+  );
+  assert!(matches!(
+    curves,
+    [MeasureCurve::Polyline { closed: false, .. }]
+  ));
+  let source = &item.appearance.source_curves[&index];
+  assert!(!source.closed && source.seam().is_none());
+  near(source.nodes[0].0, points[0]);
+  near(source.nodes[1].0, *points.last().unwrap());
+  assert!(measure_contour(item, center).is_err());
+  assert!(measure_region(item, center).is_err());
+}
+
+#[test]
+fn elevation_spatial_vertices_and_control_points_are_projected_with_individual_z() {
+  let mut drawing = Drawing::new();
+  let mut poly = dxf::entities::Polyline {
+    flags: 8,
+    ..Default::default()
+  };
+  let control_points = vec![
+    Point3::new(0.0, 0.0, 10.0),
+    Point3::new(5.0, 0.0, 30.0),
+    Point3::new(10.0, 0.0, 10.0),
+  ];
+  for p in &control_points {
+    poly.add_vertex(
+      &mut drawing,
+      dxf::entities::Vertex {
+        location: p.clone(),
+        ..Default::default()
+      },
+    );
+  }
+  let item = imported(
+    vec![
+      EntityType::Polyline(poly),
+      EntityType::Spline(dxf::entities::Spline {
+        degree_of_curve: 2,
+        control_points,
+        knot_values: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+      }),
+    ],
+    Some(tilted()),
+    Units::Millimeters,
+  );
+  for index in 0..2 {
+    let (points, _) = path(&item, index);
+    near(points[0], point(0.0, 6.0));
+    near(*points.last().unwrap(), point(-10.0, 6.0));
+    near(
+      points[points.len() / 2],
+      point(-5.0, if index == 0 { 18.0 } else { 12.0 }),
+    );
+    near(
+      item.appearance.source_curves[&index].nodes[1].0,
+      point(-5.0, 18.0),
+    );
+  }
+}
+
+#[test]
+fn ellipse_tiny_angular_gap_at_large_scale_stays_open_and_bounded() {
+  let item = imported(
+    vec![ellipse(1e12, 0.8, TAU - 1e-13)],
+    None,
+    Units::Millimeters,
+  );
+  let (points, _) = path(&item, 0);
+  assert!(distance(points[0], *points.last().unwrap()) > 0.01);
+  assert!(item.appearance.source_curves[&0].seam().is_none());
+  assert!(points.len() <= 4097);
+}
+
+#[test]
+fn ellipse_gaps_above_tolerance_and_nearby_line_do_not_create_a_seam() {
+  for (angle, nearby) in [(0.00008, false), (0.00012, false), (0.00008, true)] {
+    let mut entities = vec![ellipse(1000.0, 0.8, TAU - angle)];
+    if nearby {
+      entities.push(EntityType::Line(Line::new(
+        Point3::new(1000.0, -0.3, 0.0),
+        Point3::new(1000.0, -0.064, 0.0),
+      )));
+    }
+    let item = imported(entities, None, Units::Millimeters);
+    assert_open_ellipse(&item, 0, 800.0 * angle, Point::default());
+    assert_eq!(analyze(&item).count(IssueKind::OpenContour), 2);
+  }
+}
+
+#[test]
+fn ellipse_endpoints_keep_physical_gap_after_scaling_rotation_and_units() {
+  for (units, scale, open) in [
+    (Units::Millimeters, -1.249, false),
+    (Units::Millimeters, -1.251, true),
+    (Units::Inches, -1.249, true),
+  ] {
+    let insert = Insert {
+      name: "Oval".into(),
+      x_scale_factor: 2.0,
+      y_scale_factor: scale,
+      rotation: 90.0,
+      ..Default::default()
+    };
+    let mut item = imported(
+      vec![ellipse(125.0, 0.8, TAU - 0.00008)],
+      Some(insert),
+      units,
+    );
+    item.scale = 30.0;
+    let (points, _) = path(&item, 0);
+    assert!((distance(points[0], *points.last().unwrap()) - 0.008 * scale.abs()).abs() < 1e-8);
+    assert!(item.appearance.source_curves[&0].seam().is_none());
+    assert_eq!(
+      analyze(&item).count(IssueKind::OpenContour),
+      if open { 2 } else { 0 }
+    );
+    let result = measure_region(&item, Point::default());
+    assert_eq!(result.is_err(), open);
+    if let Ok(result) = result {
+      assert!(result.approximate);
+    }
+  }
+}
+
+fn assert_full_ellipse(item: &DrawingItem) {
+  let source = &item.appearance.source_curves[&0];
+  assert!(source.closed && source.seam().is_some());
+  let result = measure_region(item, Point::default()).unwrap();
+  let expected = PI * 1000.0 * 500.0;
+  assert!(
+    (result.area / expected - 1.0).abs() <= 0.0001,
+    "S = {}",
+    result.area
+  );
+  assert!(result.approximate);
+  assert_eq!(result.holes, 0);
+  assert_eq!(analyze(item).count(IssueKind::OpenContour), 0);
+}
+
+#[test]
+fn ellipse_full_turn_preserves_area_and_small_ellipses_use_fewer_points() {
+  let large = imported(vec![ellipse(1000.0, 0.5, TAU)], None, Units::Millimeters);
+  assert_full_ellipse(&large);
+  let small = imported(vec![ellipse(1.0, 0.5, TAU)], None, Units::Millimeters);
+  assert!(path(&small, 0).0.len() <= 73);
+  assert!(path(&small, 0).0.len() < path(&large, 0).0.len());
+}
+
+#[test]
+#[ignore = "Нужна локальная папка примеров DXF_AUDIT_FIXTURES"]
+fn audit_elevation_and_ellipse_cases() {
+  let base = PathBuf::from(std::env::var_os("DXF_AUDIT_FIXTURES").unwrap());
+  let load = |file: &str| load_dxf(&base.join(file)).unwrap();
+  assert_tilted_lines(&load("06-tilted-block.dxf"));
+  assert_full_ellipse(&load("17-ellipse.dxf"));
+  for (name, gap) in [
+    ("04-open-ellipse.dxf", 0.064),
+    ("34-open-control.dxf", 0.096),
+    ("38-nearby.dxf", 0.064),
+  ] {
+    assert_open_ellipse(&load(name), 0, gap, Point::default());
+  }
+  let offset = load("37-offset.dxf");
+  assert_open_ellipse(&offset, 2, 0.064, point(1030.0, 1000.0));
+  let region = measure_region(&offset, point(20.0, 20.0)).unwrap();
+  assert!((region.area - (10_000.0 - 100.0 * PI)).abs() < 1e-6);
+  let slits = load("10-slits.dxf");
+  let region = measure_region(&slits, point(20.0, 20.0)).unwrap();
+  assert_eq!((region.slit_count, region.slit_length), (2, 2.0));
+  assert!((region.perimeter - (402.0 + 10.0 * PI)).abs() < 1e-6);
+}
