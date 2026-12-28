@@ -49,7 +49,10 @@ impl CheckJob {
     self.requested = false;
     self.total = items.len();
     self.completed.store(0, Ordering::Relaxed);
-    let snapshots: Vec<_> = items.iter().map(snapshot).collect();
+    let snapshots: Vec<_> = items
+      .iter()
+      .map(|item| item.is_visible().then(|| snapshot(item)))
+      .collect();
     let completed = self.completed.clone();
     let wake = context.clone();
     let (sender, receiver) = mpsc::channel();
@@ -60,7 +63,7 @@ impl CheckJob {
           snapshots
             .iter()
             .map(|item| {
-              let report = analyze(item);
+              let report = item.as_ref().map(analyze).unwrap_or_default();
               completed.fetch_add(1, Ordering::Relaxed);
               wake.request_repaint();
               report

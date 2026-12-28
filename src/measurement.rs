@@ -56,6 +56,9 @@ pub fn pick_round(
   let mut best = None;
   let mut best_distance = SNAP_RADIUS;
   for (index, item) in items.iter().enumerate().rev() {
+    if !item.is_visible() {
+      continue;
+    }
     let local = item.local_point(transform.screen_to_world(pointer));
     for primitive_index in nearby_primitives(item, transform, local) {
       let primitive = &item.primitives[primitive_index];
@@ -117,7 +120,10 @@ fn search_snap(
   let mut best = None;
   let mut best_score = f32::INFINITY;
   for (index, item) in items.iter().enumerate().rev() {
-    if owner.is_some_and(|owner| owner != index) || moving.is_some_and(|snap| snap.item == index) {
+    if !item.is_visible()
+      || owner.is_some_and(|owner| owner != index)
+      || moving.is_some_and(|snap| snap.item == index)
+    {
       continue;
     }
     // Для перпендикуляра переводим исходную точку в координаты целевого чертежа.
@@ -489,6 +495,11 @@ impl MeasurementState {
     pointer: Pos2,
   ) -> Option<Snap> {
     if self.tool == Tool::Align {
+      if let Some(anchor) = self.start_snap()
+        && !items.get(anchor.item)?.is_visible()
+      {
+        return None;
+      }
       return search_snap(items, transform, pointer, None, None, self.start_snap());
     }
     if !matches!(self.tool, Tool::Linear | Tool::Angle) {
@@ -576,7 +587,7 @@ impl MeasurementState {
   pub fn click(&mut self, items: &[DrawingItem], transform: ViewTransform, pointer: Pos2) {
     self.notice = None;
     if let Some(Draft::Place(mut dimension)) = self.draft.clone() {
-      if let Some(item) = items.get(dimension.item) {
+      if let Some(item) = items.get(dimension.item).filter(|item| item.is_visible()) {
         dimension.label = item.local_point(transform.screen_to_world(pointer));
         self.completed.push(dimension);
       }
@@ -585,8 +596,11 @@ impl MeasurementState {
     }
     if self.tool == Tool::Region {
       for (index, item) in items.iter().enumerate().rev() {
+        if !item.is_visible() {
+          continue;
+        }
         let local = item.local_point(transform.screen_to_world(pointer));
-        let b = item.bounds;
+        let b = item.canvas_bounds();
         if local.x < b.min.x || local.x > b.max.x || local.y < b.min.y || local.y > b.max.y {
           continue;
         }
@@ -657,7 +671,8 @@ impl MeasurementState {
       Some(Draft::Place(dimension)) => {
         let mut result = dimension.clone();
         result.label = items
-          .get(result.item)?
+          .get(result.item)
+          .filter(|item| item.is_visible())?
           .local_point(transform.screen_to_world(pointer));
         Some(result)
       }

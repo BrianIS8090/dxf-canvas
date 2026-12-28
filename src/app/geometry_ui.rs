@@ -33,7 +33,7 @@ pub(super) fn paint_alignment(
     );
   }
   // Крупные планы предварительно показываем рамкой, без повторной отрисовки всего файла.
-  let corners = item.bounds.corners().map(screen);
+  let corners = item.canvas_bounds().corners().map(screen);
   for i in 0..4 {
     paint_segment(
       painter,

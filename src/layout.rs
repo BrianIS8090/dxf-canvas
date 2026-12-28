@@ -43,25 +43,28 @@ impl OccupiedRect {
 }
 
 pub fn arrange(items: &mut [DrawingItem], viewport_aspect: f64) -> Option<Bounds> {
-  if items.is_empty() {
+  let count = items.iter().filter(|item| item.is_visible()).count();
+  if count == 0 {
     return None;
   }
 
   let typical_size = items
     .iter()
+    .filter(|item| item.is_visible())
     .map(|item| {
       let bounds = item.scaled_bounds();
       bounds.width().max(bounds.height())
     })
     .filter(|value| value.is_finite() && *value > 0.0)
     .sum::<f64>()
-    / items.len().max(1) as f64;
+    / count as f64;
   let gap = (typical_size * 0.06).clamp(8.0, 180.0);
   let label_band = (typical_size * 0.075).clamp(16.0, 220.0);
 
   let mut rectangles: Vec<_> = items
     .iter()
     .enumerate()
+    .filter(|(_, item)| item.is_visible())
     .map(|(index, item)| {
       let bounds = item.scaled_bounds();
       PackedRect {
@@ -153,8 +156,8 @@ pub fn arrange(items: &mut [DrawingItem], viewport_aspect: f64) -> Option<Bounds
   }
 
   let mut result = Bounds::empty();
-  for item in items.iter() {
-    result.include_bounds(item.placed_bounds());
+  for item in items.iter().filter(|item| item.is_visible()) {
+    result.include_bounds(item.world_bounds(item.canvas_bounds()));
   }
   result.is_valid().then_some(result)
 }

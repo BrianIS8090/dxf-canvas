@@ -82,6 +82,7 @@ enum CanvasInteraction {
 pub struct DxfCanvasApp {
   items: Vec<DrawingItem>,
   history: history::History,
+  isolation: Option<history::FileMask>,
   errors: Vec<String>,
   world_bounds: Option<Bounds>,
   view_center: Point,
@@ -110,6 +111,7 @@ impl DxfCanvasApp {
       items: Vec::new(),
       errors: Vec::new(),
       history: history::History::default(),
+      isolation: None,
       world_bounds: None,
       view_center: Point::default(),
       zoom: 1.0,
@@ -174,20 +176,32 @@ impl DxfCanvasApp {
   }
 
   fn poll_imports(&mut self, context: &egui::Context) {
-    if let Some(result) = self.imports.poll(context, self.diagnostics.enabled) {
+    if let Some(result) = self.imports.poll(
+      context,
+      self.diagnostics.enabled && self.isolation.is_none(),
+    ) {
       match result {
         Ok(mut loaded) => {
-          if let Some(report) = loaded.report {
-            self.diagnostics.reports.push(report);
+          if self.diagnostics.enabled {
+            self
+              .diagnostics
+              .reports
+              .push(loaded.report.unwrap_or_default());
           }
           self.diagnostics.clear_selection();
           place_new_item(&mut loaded.item, &self.items);
+          loaded.item.appearance.hidden = self.isolation.is_some();
+          if loaded.item.is_visible() {
+            self.selected_item = Some(self.items.len());
+          }
           self.items.push(loaded.item);
-          self.selected_item = Some(self.items.len() - 1);
           self.recalculate_world_bounds();
         }
         Err(error) => self.errors.push(error),
       }
+    }
+    if !self.imports.is_busy() {
+      self.selection_before_import = None;
     }
     // Вписываем только первую загрузку в пустое окно. Последующие импорты не двигают вид.
     if self.fit_initial_import && !self.imports.is_busy() {
@@ -198,14 +212,15 @@ impl DxfCanvasApp {
 
   fn recalculate_world_bounds(&mut self) {
     let mut bounds = Bounds::empty();
-    for item in &self.items {
-      bounds.include_bounds(item.placed_bounds());
+    for item in self.items.iter().filter(|item| item.is_visible()) {
+      bounds.include_bounds(item.world_bounds(item.canvas_bounds()));
     }
     self.world_bounds = bounds.is_valid().then_some(bounds);
   }
 
   fn fit_all(&mut self, canvas_rect: Rect) {
     let Some(bounds) = self.world_bounds else {
+      self.needs_fit = false;
       return;
     };
     let usable_width = (canvas_rect.width() - CANVAS_PADDING * 2.0).max(1.0);
@@ -225,7 +240,11 @@ impl DxfCanvasApp {
     let Some(selection) = self.diagnostics.take_focus_request() else {
       return;
     };
-    let Some(item) = self.items.get(selection.item) else {
+    let Some(item) = self
+      .items
+      .get(selection.item)
+      .filter(|item| item.is_visible())
+    else {
       return;
     };
     let Some(finding) = self
@@ -341,11 +360,11 @@ impl DxfCanvasApp {
       && primary_pressed
       && let Some(pointer) = ui.input(|input| input.pointer.press_origin()).or(pointer)
     {
-      let handle = self.selected_item.and_then(|index| {
+      let handle = self.visible_selection().and_then(|index| {
         resize_handle_at(&self.items[index], transform, pointer).map(|corner| (index, corner))
       });
       let rotate = self
-        .selected_item
+        .visible_selection()
         .filter(|&index| rotation_handle_at(&self.items[index], transform, pointer));
       if let Some(index) = rotate {
         self.begin_motion(index, history::Gesture::Drag);
@@ -359,7 +378,7 @@ impl DxfCanvasApp {
       } else if let Some((index, corner)) = handle {
         self.begin_motion(index, history::Gesture::Drag);
         let item = &self.items[index];
-        let anchor_local = corner.opposite_local(item.bounds);
+        let anchor_local = corner.opposite_local(item.canvas_bounds());
         let anchor_world = item.world_point(anchor_local);
         let pointer_world = transform.screen_to_world(pointer);
         self.interaction = Some(CanvasInteraction::ScaleItem {
@@ -445,7 +464,7 @@ impl DxfCanvasApp {
     if response.hovered() && scroll.abs() > 0.01 && self.interaction.is_none() {
       let pointer = pointer.unwrap_or(canvas_rect.center());
       if ctrl {
-        let index = hit_test_items(&self.items, transform, pointer).or(self.selected_item);
+        let index = hit_test_items(&self.items, transform, pointer).or(self.visible_selection());
         if let Some(index) = index {
           self.begin_motion(index, history::Gesture::Wheel(ui.input(|input| input.time)));
           self.selected_item = Some(index);
@@ -483,7 +502,7 @@ impl DxfCanvasApp {
       _ if response.hovered() => pointer
         .and_then(|pointer| {
           self
-            .selected_item
+            .visible_selection()
             .and_then(|index| {
               let item = &self.items[index];
               if rotation_handle_at(item, transform, pointer) {
@@ -505,7 +524,7 @@ impl DxfCanvasApp {
     if response.hovered()
       && pointer.is_some_and(|p| {
         self
-          .selected_item
+          .visible_selection()
           .is_some_and(|i| rotation_handle_at(&self.items[i], transform, p))
       })
     {
@@ -553,11 +572,16 @@ impl DxfCanvasApp {
       {
         self.choose_files();
       }
+    } else if self.visible_file_indices().next().is_none() {
+      self.show_visibility_recovery(ui, rect);
     } else {
       let transform = self.transform(rect);
       let painter = painter.with_clip_rect(rect);
       let mut labels = Vec::new();
       for (index, item) in self.items.iter().enumerate() {
+        if !item.is_visible() {
+          continue;
+        }
         draw_item(
           &painter,
           item,
@@ -570,10 +594,13 @@ impl DxfCanvasApp {
       }
       if self.diagnostics.enabled {
         for (item, report) in self.items.iter().zip(&self.diagnostics.reports) {
+          if !item.is_visible() {
+            continue;
+          }
           paint_report(&painter, item, report, transform, self.diagnostics.filter);
         }
       }
-      if let Some(index) = self.selected_item
+      if let Some(index) = self.visible_selection()
         && let Some(item) = self.items.get(index)
       {
         self
@@ -588,7 +615,11 @@ impl DxfCanvasApp {
         }
       }
       for dimension in &self.measurements.completed {
-        if let Some(item) = self.items.get(dimension.item) {
+        if let Some(item) = self
+          .items
+          .get(dimension.item)
+          .filter(|item| item.is_visible())
+        {
           paint_dimension(
             &painter,
             dimension,
@@ -600,7 +631,7 @@ impl DxfCanvasApp {
         }
       }
       if let Some(snap) = self.measurements.start_snap()
-        && let Some(item) = self.items.get(snap.item)
+        && let Some(item) = self.items.get(snap.item).filter(|item| item.is_visible())
       {
         paint_snap(&painter, snap, item, transform);
       }
@@ -623,6 +654,10 @@ impl DxfCanvasApp {
           .hover_snap(&self.items, transform, pointer);
         if self.measurements.tool == Tool::Align
           && let Some(anchor) = self.measurements.start_snap()
+          && self
+            .items
+            .get(anchor.item)
+            .is_some_and(DrawingItem::is_visible)
         {
           let target = hover
             .map(|snap| transform.world_to_screen(self.items[snap.item].world_point(snap.point)));
@@ -647,7 +682,10 @@ impl DxfCanvasApp {
       }
       if self.diagnostics.enabled
         && let Some(selection) = self.diagnostics.selected
-        && let Some(item) = self.items.get(selection.item)
+        && let Some(item) = self
+          .items
+          .get(selection.item)
+          .filter(|item| item.is_visible())
         && let Some(finding) = self
           .diagnostics
           .reports
@@ -734,7 +772,7 @@ impl DxfCanvasApp {
         (egui::Key::G, Tool::Angle),
         (egui::Key::A, Tool::Region),
       ] {
-        if (tool != Tool::Align || self.items.len() >= 2)
+        if (tool != Tool::Align || self.visible_file_indices().nth(1).is_some())
           && context.input(|input| input.modifiers == Modifiers::NONE && input.key_pressed(key))
         {
           self.finish_motion();
@@ -957,7 +995,7 @@ fn draw_item(
 }
 
 fn item_screen_rect(item: &DrawingItem, transform: ViewTransform) -> Rect {
-  let bounds = item.placed_bounds();
+  let bounds = item.world_bounds(item.canvas_bounds());
   Rect::from_two_pos(
     transform.world_to_screen(Point::new(bounds.min.x, bounds.max.y)),
     transform.world_to_screen(Point::new(bounds.max.x, bounds.min.y)),
@@ -966,8 +1004,9 @@ fn item_screen_rect(item: &DrawingItem, transform: ViewTransform) -> Rect {
 
 fn selection_bounds(item: &DrawingItem, transform: ViewTransform) -> Bounds {
   let padding = 5.0 / transform.local_scale(item).max(1.0e-12);
-  let min = Point::new(item.bounds.min.x - padding, item.bounds.min.y - padding);
-  let max = Point::new(item.bounds.max.x + padding, item.bounds.max.y + padding);
+  let bounds = item.canvas_bounds();
+  let min = Point::new(bounds.min.x - padding, bounds.min.y - padding);
+  let max = Point::new(bounds.max.x + padding, bounds.max.y + padding);
   Bounds { min, max }
 }
 
@@ -983,7 +1022,7 @@ fn selection_handles(item: &DrawingItem, transform: ViewTransform) -> [(ResizeCo
 }
 
 fn rotation_handle(item: &DrawingItem, transform: ViewTransform) -> (Pos2, Pos2) {
-  let edge = Point::new(item.bounds.max.x, item.bounds.center().y);
+  let edge = Point::new(item.canvas_bounds().max.x, item.bounds.center().y);
   let axis = item.rotation.apply(Point::new(1.0, 0.0));
   let direction = egui::vec2(axis.x as f32, -axis.y as f32);
   let anchor = transform.world_to_screen(item.world_point(edge)) + direction * 5.0;
@@ -1046,12 +1085,16 @@ fn hit_test_items(items: &[DrawingItem], transform: ViewTransform, pointer: Pos2
     .enumerate()
     .rev()
     .find(|(_, item)| {
+      if !item.is_visible() {
+        return false;
+      }
       let local = item.local_point(transform.screen_to_world(pointer));
       let pad = 5.0 / transform.local_scale(item).max(1.0e-12);
-      local.x >= item.bounds.min.x - pad
-        && local.x <= item.bounds.max.x + pad
-        && local.y >= item.bounds.min.y - pad
-        && local.y <= item.bounds.max.y + pad
+      let bounds = item.canvas_bounds();
+      local.x >= bounds.min.x - pad
+        && local.x <= bounds.max.x + pad
+        && local.y >= bounds.min.y - pad
+        && local.y <= bounds.max.y + pad
     })
     .map(|(index, _)| index)
 }
@@ -1216,6 +1259,7 @@ mod tests {
       items: vec![item("other.dxf", Point::default()), target],
       errors: vec![],
       history: history::History::default(),
+      isolation: None,
       world_bounds: None,
       view_center: Point::default(),
       zoom: 0.1,

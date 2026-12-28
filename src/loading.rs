@@ -150,10 +150,17 @@ impl ImportQueue {
           wake.request_repaint();
         };
         let loaded = load_cancellable(&worker_path, update_phase, &worker_cancelled)
-          .map(|item| {
+          .map(|mut item| {
+            if !worker_cancelled.load(Ordering::Relaxed) {
+              item.update_layer_bounds();
+            }
             let report = (diagnostics && !worker_cancelled.load(Ordering::Relaxed)).then(|| {
               update_phase("Проверка геометрии чертежа…");
-              analyze(&item)
+              if item.is_visible() {
+                analyze(&item)
+              } else {
+                DiagnosticReport::default()
+              }
             });
             Box::new(LoadedDrawing { item, report })
           })

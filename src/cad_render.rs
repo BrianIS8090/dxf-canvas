@@ -16,6 +16,9 @@ fn screen_bounds(bounds: Bounds, item: &DrawingItem, view: ViewTransform) -> Rec
 }
 
 pub fn paint(painter: &egui::Painter, item: &DrawingItem, view: ViewTransform) {
+  if !item.is_visible() {
+    return;
+  }
   let palette = Palette::get(painter.ctx());
   let clip = painter.clip_rect();
   let default_style = EntityStyle::default();
@@ -692,8 +695,21 @@ fn paint_text(painter: &egui::Painter, item: &DrawingItem, view: ViewTransform, 
   ));
 }
 
-pub fn layers_ui(ui: &mut egui::Ui, item: &mut DrawingItem, filter: &mut String) -> bool {
-  let mut changed = false;
+#[derive(Clone, Copy)]
+pub enum LayerChange {
+  Visible(usize, bool),
+  All(bool),
+  Reset,
+  Isolate(usize),
+  Restore,
+}
+
+pub fn layers_ui(
+  ui: &mut egui::Ui,
+  item: &DrawingItem,
+  filter: &mut String,
+) -> Option<LayerChange> {
+  let mut change = None;
   egui::CollapsingHeader::new(format!("Слои ({})", item.appearance.layers.len()))
     .default_open(true)
     .show(ui, |ui| {
@@ -704,29 +720,26 @@ pub fn layers_ui(ui: &mut egui::Ui, item: &mut DrawingItem, filter: &mut String)
       );
       ui.horizontal_wrapped(|ui| {
         if ui.small_button("Все").clicked() {
-          for layer in &mut item.appearance.layers {
-            layer.visible = true;
-          }
-          changed = true;
+          change = Some(LayerChange::All(true));
         }
         if ui.small_button("Ни одного").clicked() {
-          for layer in &mut item.appearance.layers {
-            layer.visible = false;
-          }
-          changed = true;
+          change = Some(LayerChange::All(false));
         }
         if ui.small_button("Как в DXF").clicked() {
-          item.appearance.reset_layers();
-          changed = true;
+          change = Some(LayerChange::Reset);
         }
       });
+      if item.appearance.layer_isolation.is_some() && ui.button("Выйти из изоляции слоя").clicked()
+      {
+        change = Some(LayerChange::Restore);
+      }
       let query = filter.to_lowercase();
       egui::ScrollArea::vertical()
         .id_salt(("layers", &item.path))
         .max_height(ui.available_height().max(80.0))
         .show(ui, |ui| {
           let mut matches = 0;
-          for (index, layer) in item.appearance.layers.iter_mut().enumerate() {
+          for (index, layer) in item.appearance.layers.iter().enumerate() {
             if !query.is_empty() && !layer.name.to_lowercase().contains(&query) {
               continue;
             }
@@ -740,7 +753,15 @@ pub fn layers_ui(ui: &mut egui::Ui, item: &mut DrawingItem, filter: &mut String)
                   1.0,
                   Palette::get(ui.ctx()).drawing_color(layer.color),
                 );
-                let checkbox = ui.checkbox(&mut layer.visible, "");
+                let mut visible = layer.visible;
+                let checkbox = ui.checkbox(&mut visible, "");
+                if ui
+                  .small_button("Только")
+                  .on_hover_text("Изолировать этот слой")
+                  .clicked()
+                {
+                  change = Some(LayerChange::Isolate(index));
+                }
                 let label = ui
                   .add(egui::Label::new(&layer.name).truncate())
                   .on_hover_text(format!(
@@ -753,7 +774,9 @@ pub fn layers_ui(ui: &mut egui::Ui, item: &mut DrawingItem, filter: &mut String)
                       ""
                     }
                   ));
-                changed |= checkbox.labelled_by(label.id).changed();
+                if checkbox.labelled_by(label.id).changed() {
+                  change = Some(LayerChange::Visible(index, visible));
+                }
               })
             });
           }
@@ -762,7 +785,7 @@ pub fn layers_ui(ui: &mut egui::Ui, item: &mut DrawingItem, filter: &mut String)
           }
         });
     });
-  changed
+  change
 }
 
 #[cfg(test)]

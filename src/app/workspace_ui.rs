@@ -1,3 +1,4 @@
+use super::history::FileChange;
 use super::*;
 use crate::icons::{Icon, button as icon_button};
 
@@ -191,6 +192,69 @@ mod tests {
     click_label(&mut app, &context, 760.0, "Отменить");
     assert!(app.measurements.completed.is_empty());
     assert_eq!(app.items.len(), 2);
+  }
+
+  #[test]
+  fn workspace_file_visibility_buttons_keep_selection_and_return_even_with_search() {
+    let mut app = super::super::tests::focus_test_app();
+    app.diagnostics.clear();
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    app.recalculate_world_bounds();
+    let world = app.world_bounds;
+    click_label(&mut app, &context, 760.0, "Скрыть");
+    assert_eq!(app.world_bounds, Some(app.items[1].placed_bounds()));
+    assert_ne!(app.selected_item, Some(0));
+    click_label(&mut app, &context, 760.0, "Показать");
+    assert_eq!(app.world_bounds, world);
+    assert_eq!(app.selected_item, Some(0));
+    click_label(&mut app, &context, 760.0, "Изолировать");
+    assert_eq!(app.world_bounds, Some(app.items[0].placed_bounds()));
+    app.workspace.file_filter = "спрятаны все карточки".into();
+    click_label(&mut app, &context, 760.0, "Выйти из изоляции");
+    assert_eq!(app.world_bounds, world);
+    assert_eq!(app.measurements.completed.len(), 1);
+  }
+
+  #[test]
+  fn workspace_slider_drag_is_one_undo_step() {
+    let mut app = super::super::tests::focus_test_app();
+    app.diagnostics.clear();
+    app.measurements.set_tool(Tool::Select);
+    let context = egui::Context::default();
+    configure_fonts_and_style(&context);
+    let _ = frame(&mut app, &context, 1280.0, vec![]);
+    let _ = frame(&mut app, &context, 1280.0, vec![]);
+    let rect = context
+      .data_mut(|data| data.get_temp::<Rect>(egui::Id::new("scale_slider")))
+      .unwrap();
+    let mut pos = rect.center();
+    let button = |pos, pressed| egui::Event::PointerButton {
+      pos,
+      pressed,
+      button: PointerButton::Primary,
+      modifiers: Modifiers::NONE,
+    };
+    let _ = frame(
+      &mut app,
+      &context,
+      1280.0,
+      vec![egui::Event::PointerMoved(pos), button(pos, true)],
+    );
+    for _ in 0..4 {
+      pos.x += 6.0;
+      let _ = frame(
+        &mut app,
+        &context,
+        1280.0,
+        vec![egui::Event::PointerMoved(pos)],
+      );
+    }
+    let _ = frame(&mut app, &context, 1280.0, vec![button(pos, false)]);
+    assert!(app.items[0].scale > 1.0);
+    click_label(&mut app, &context, 1280.0, "Отменить");
+    assert_eq!(app.items[0].scale, 1.0);
+    assert_eq!(app.measurements.completed.len(), 1);
   }
 
   #[test]
@@ -457,6 +521,7 @@ enum ClearTarget {
 pub(super) struct WorkspaceUi {
   tab: InspectorTab,
   file_filter: String,
+  pub(super) layer_owner: Option<usize>,
   pub(super) help_open: bool,
   clear_target: Option<ClearTarget>,
   inspector_visible: bool,
@@ -472,6 +537,7 @@ impl Default for WorkspaceUi {
     Self {
       tab: InspectorTab::Files,
       file_filter: String::new(),
+      layer_owner: None,
       help_open: false,
       clear_target: None,
       inspector_visible: true,
@@ -488,9 +554,9 @@ impl DxfCanvasApp {
   fn toggle_check(&mut self) {
     if self.diagnostics.enabled {
       self.diagnostics.clear();
-    } else if !self.items.is_empty() {
+    } else if self.visible_file_indices().next().is_some() {
       self.diagnostics.enabled = true;
-      self.checking.request();
+      self.refresh_checks();
       self.interaction = None;
       self.workspace.tab = InspectorTab::Check;
       self.workspace.inspector_visible = true;
@@ -500,6 +566,7 @@ impl DxfCanvasApp {
   pub(super) fn show_toolbar(&mut self, root: &mut egui::Ui) {
     let palette = Palette::get(root.ctx());
     let loaded = !self.items.is_empty();
+    let visible_count = self.visible_file_indices().count();
     egui::Panel::top("toolbar")
       .frame(
         egui::Frame::new()
@@ -555,17 +622,24 @@ impl DxfCanvasApp {
             self.choose_files();
           }
           ui.separator();
-          if icon_button(ui, Icon::Fit, "Вписать всё", wide, loaded, false)
-            .on_hover_text("Показать все чертежи · Ctrl+0")
+          if icon_button(ui, Icon::Fit, "Вписать всё", wide, visible_count > 0, false)
+            .on_hover_text("Вписать видимые чертежи · Ctrl+0")
             .clicked()
           {
             self.needs_fit = true;
           }
-          if icon_button(ui, Icon::Arrange, "Разложить", wide, loaded, false)
-            .on_hover_text(
-              "Расположить все файлы заново и вписать в окно. Углы поворота и масштабы сохранятся.",
-            )
-            .clicked()
+          if icon_button(
+            ui,
+            Icon::Arrange,
+            "Разложить",
+            wide,
+            visible_count > 0,
+            false,
+          )
+          .on_hover_text(
+            "Расположить видимые файлы и вписать в окно. Углы поворота и масштабы сохранятся.",
+          )
+          .clicked()
           {
             self.needs_layout = true;
             self.needs_fit = true;
@@ -691,9 +765,9 @@ impl DxfCanvasApp {
               label,
               wide,
               if tool == Tool::Align {
-                self.items.len() >= 2
+                visible_count >= 2
               } else {
-                loaded || tool == Tool::Select
+                visible_count > 0 || tool == Tool::Select
               },
               self.measurements.tool == tool,
             )
@@ -760,7 +834,7 @@ impl DxfCanvasApp {
               Icon::Check,
               "Проверить",
               wide,
-              loaded,
+              visible_count > 0 || self.diagnostics.enabled,
               self.diagnostics.enabled,
             )
             .on_hover_text("Подсветить проблемные места. Повторное нажатие выключает подсветку.")
@@ -812,12 +886,44 @@ impl DxfCanvasApp {
           }
         });
         ui.separator();
+        if self.isolation.is_some() {
+          if ui.button("Выйти из изоляции").clicked() {
+            self.change_files(FileChange::Restore);
+          }
+        } else if self.items.iter().any(|item| item.appearance.hidden)
+          && ui.button("Показать все файлы").clicked()
+        {
+          self.change_files(FileChange::ShowAll);
+        }
         match self.workspace.tab {
           InspectorTab::Files => self.files_panel(ui),
           InspectorTab::Layers => self.layers_panel(ui),
           InspectorTab::Check => self.check_panel(ui),
         }
       });
+  }
+
+  pub(super) fn show_visibility_recovery(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    let all_hidden = self.items.iter().all(|item| item.appearance.hidden);
+    let action = if self.isolation.is_some() {
+      "Выйти из изоляции"
+    } else if all_hidden {
+      "Показать все файлы"
+    } else {
+      "Открыть слои"
+    };
+    let button = Rect::from_center_size(rect.center(), Vec2::new(205.0, 36.0));
+    if ui.put(button, egui::Button::new(action)).clicked() {
+      if self.isolation.is_some() {
+        self.change_files(FileChange::Restore);
+      } else if all_hidden {
+        self.change_files(FileChange::ShowAll);
+      } else {
+        self.workspace.inspector_visible = true;
+        self.workspace.tab = InspectorTab::Layers;
+        self.layer_filter.clear();
+      }
+    }
   }
 
   fn files_panel(&mut self, ui: &mut egui::Ui) {
@@ -850,18 +956,19 @@ impl DxfCanvasApp {
     ui.add_space(6.0);
     let query = self.workspace.file_filter.trim().to_lowercase();
     let mut remove = None;
+    let mut visibility = None;
     let mut focus = None;
     let mut scale_change = None;
     let mut matches = 0;
     egui::ScrollArea::vertical()
       .id_salt("file_list")
       .show(ui, |ui| {
-        for (index, item) in self.items.iter_mut().enumerate() {
+        for (index, item) in self.items.iter().enumerate() {
           if !query.is_empty() && !item.name.to_lowercase().contains(&query) {
             continue;
           }
           matches += 1;
-          let selected = self.selected_item == Some(index);
+          let selected = item.is_visible() && self.selected_item == Some(index);
           egui::Frame::new()
             .fill(if selected {
               Palette::get(ui.ctx()).selected
@@ -903,10 +1010,10 @@ impl DxfCanvasApp {
                     "{}\nДвойной щелчок — приблизить файл",
                     item.path.display()
                   ));
-                if response.clicked() {
+                if response.clicked() && item.is_visible() {
                   self.selected_item = Some(index);
                 }
-                if response.double_clicked() {
+                if response.double_clicked() && item.is_visible() {
                   self.selected_item = Some(index);
                   focus = Some(index);
                 }
@@ -944,6 +1051,42 @@ impl DxfCanvasApp {
                   format!("Не показано сущностей: {}", item.unsupported_entities),
                 );
               }
+              ui.horizontal_wrapped(|ui| {
+                if self.isolation.is_some() {
+                  if item.appearance.hidden {
+                    if ui
+                      .button("Изолировать")
+                      .on_hover_text("Показывать только этот файл")
+                      .clicked()
+                    {
+                      visibility = Some(FileChange::Isolate(index));
+                    }
+                  } else {
+                    ui.weak("Изолирован");
+                  }
+                } else if item.appearance.hidden {
+                  if ui.button("Показать").clicked() {
+                    visibility = Some(FileChange::Show(index));
+                  }
+                  ui.weak("Скрыт");
+                } else {
+                  if ui.button("Скрыть").clicked() {
+                    visibility = Some(FileChange::Hide(index));
+                  }
+                  if self.items.len() > 1 && ui.button("Изолировать").clicked() {
+                    visibility = Some(FileChange::Isolate(index));
+                  }
+                }
+                if !item.appearance.hidden
+                  && !item.is_visible()
+                  && ui.button("Открыть слои").clicked()
+                {
+                  self.workspace.tab = InspectorTab::Layers;
+                  self.workspace.layer_owner = Some(index);
+                  self.selected_item = None;
+                  self.layer_filter.clear();
+                }
+              });
               if selected {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -980,14 +1123,15 @@ impl DxfCanvasApp {
                 ui.label(RichText::new("Масштаб на холсте").small().strong());
                 let mut scale = item.scale;
                 ui.horizontal(|ui| {
-                  if ui
-                    .add(
-                      egui::Slider::new(&mut scale, MIN_ITEM_SCALE..=MAX_ITEM_SCALE)
-                        .logarithmic(true)
-                        .show_value(false),
-                    )
-                    .changed()
-                  {
+                  let slider = ui.add(
+                    egui::Slider::new(&mut scale, MIN_ITEM_SCALE..=MAX_ITEM_SCALE)
+                      .logarithmic(true)
+                      .show_value(false),
+                  );
+                  #[cfg(test)]
+                  ui.ctx()
+                    .data_mut(|data| data.insert_temp(egui::Id::new("scale_slider"), slider.rect));
+                  if slider.changed() {
                     scale_change = Some((index, scale, true));
                   }
                   ui.label(format!("{:.0}%", scale * 100.0));
@@ -1032,6 +1176,9 @@ impl DxfCanvasApp {
           ui.label("Файлы не найдены. Измените или сбросьте поиск.");
         }
       });
+    if let Some(change) = visibility {
+      self.change_files(change);
+    }
     if let Some((index, scale, slider)) = scale_change {
       self.begin_motion(index, history::Gesture::Slider);
       self.items[index].scale = scale;
@@ -1055,10 +1202,13 @@ impl DxfCanvasApp {
   }
 
   fn selected_file_picker(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+    let layers = self.workspace.tab == InspectorTab::Layers;
+    let selectable = |item: &DrawingItem| !item.appearance.hidden && (layers || item.is_visible());
     let mut index = self
       .selected_item
-      .filter(|&i| i < self.items.len())
-      .unwrap_or(0);
+      .or(self.workspace.layer_owner.filter(|_| layers))
+      .filter(|&i| self.items.get(i).is_some_and(selectable))
+      .or_else(|| self.items.iter().position(selectable))?;
     let width = ui.available_width();
     egui::ComboBox::from_id_salt("inspector_file")
       .width(width)
@@ -1067,6 +1217,9 @@ impl DxfCanvasApp {
       .show_ui(ui, |ui| {
         ui.set_max_width(width);
         for (i, item) in self.items.iter().enumerate() {
+          if !selectable(item) {
+            continue;
+          }
           if ui
             .add(egui::Button::selectable(index == i, &item.name).truncate())
             .on_hover_text(&item.name)
@@ -1078,10 +1231,11 @@ impl DxfCanvasApp {
       })
       .response
       .on_hover_text(&self.items[index].name);
-    if self.selected_item != Some(index) {
-      self.selected_item = Some(index);
+    if self.workspace.layer_owner != Some(index) {
       self.layer_filter.clear();
     }
+    self.workspace.layer_owner = Some(index);
+    self.selected_item = self.items[index].is_visible().then_some(index);
     ui.add_space(6.0);
     Some(index)
   }
@@ -1101,16 +1255,10 @@ impl DxfCanvasApp {
         .color(Palette::get(ui.ctx()).muted),
     );
     ui.add_space(8.0);
-    if crate::cad_render::layers_ui(ui, &mut self.items[index], &mut self.layer_filter) {
-      self.workspace.origin.invalidate();
-      self.diagnostics.clear_selection();
-      if self.diagnostics.enabled {
-        self.diagnostics.reports.clear();
-        self.checking.request();
-      }
-      // При смене видимости отменяем только построение, сохраняя выбранный инструмент.
-      let tool = self.measurements.tool;
-      self.measurements.set_tool(tool);
+    if let Some(change) =
+      crate::cad_render::layers_ui(ui, &self.items[index], &mut self.layer_filter)
+    {
+      self.change_layers(index, change);
     }
   }
 
@@ -1172,6 +1320,9 @@ impl DxfCanvasApp {
     }
     show_legend(ui, &mut self.diagnostics);
     for (index, item) in self.items.iter().enumerate() {
+      if !item.is_visible() {
+        continue;
+      }
       ui.label(RichText::new(&item.name).strong());
       if let Some(report) = self.diagnostics.reports.get(index) {
         let selected = self
@@ -1247,8 +1398,8 @@ impl DxfCanvasApp {
   }
 
   fn focus_item(&mut self, index: usize) {
-    if let Some(item) = self.items.get(index) {
-      let bounds = item.placed_bounds();
+    if let Some(item) = self.items.get(index).filter(|item| item.is_visible()) {
+      let bounds = item.world_bounds(item.canvas_bounds());
       self.view_center = bounds.center();
       // Точный размер доступного холста учитывается при следующей отрисовке.
       self.workspace.focus_bounds = Some(bounds);
@@ -1322,7 +1473,7 @@ impl DxfCanvasApp {
       egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
         ui.heading("Холст");
         for (key, action) in [
-          ("Ctrl+O", "Добавить DWG / DXF"), ("Ctrl+0", "Вписать все файлы"),
+          ("Ctrl+O", "Добавить DWG / DXF"), ("Ctrl+0", "Вписать видимые файлы"),
           ("Колесо", "Приблизить участок под курсором"),
             ("Средняя кнопка мыши", "Перемещать холст"),
           ("V · левая кнопка мыши", "Выбрать и двигать файл"),
@@ -1332,6 +1483,9 @@ impl DxfCanvasApp {
           ("L / D / R / G / A", "Линейный / диаметр / радиус / угол / площадь"),
           ("Ctrl+Z", "Отменить незавершённое построение или последнее действие на холсте"), ("Esc", "Отменить построение; повторно — вернуться к выбору"),
         ] { ui.horizontal_wrapped(|ui| { ui.label(RichText::new(key).strong()); ui.label(action); }); }
+        ui.separator();
+        ui.heading("Видимость");
+        ui.label("Во вкладке «Файлы» можно скрыть чертёж или оставить его одного. В «Слоях» кнопка «Только» изолирует один слой. Выход из изоляции вернёт прежнюю видимость.");
         ui.separator();
         ui.heading("Привязки");
         ui.label("Линейный размер: выберите первую точку, затем вторую и место подписи. Концы, середины, центры и квадранты определяются автоматически. После первой точки доступна привязка «Перпендикуляр» к линии.");
@@ -1358,6 +1512,8 @@ impl DxfCanvasApp {
           if ui.button("Очистить").clicked() {
             if matches!(target, ClearTarget::Canvas) {
               self.history = Default::default();
+              self.isolation = None;
+              self.workspace.layer_owner = None;
               self.items.clear(); self.world_bounds = None; self.selected_item = None;
               self.workspace.origin = Default::default();
               self.measurements.set_tool(Tool::Select);

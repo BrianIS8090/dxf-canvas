@@ -44,11 +44,101 @@ struct Motion {
   selected: Option<usize>,
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct FileMask {
+  hidden: Vec<bool>,
+  selected: Option<usize>,
+  layer_owner: Option<usize>,
+}
+
+impl FileMask {
+  fn capture(app: &DxfCanvasApp) -> Self {
+    Self {
+      hidden: app
+        .items
+        .iter()
+        .map(|item| item.appearance.hidden)
+        .collect(),
+      selected: app.selected_item,
+      layer_owner: app.workspace.layer_owner,
+    }
+  }
+
+  fn apply(self, app: &mut DxfCanvasApp) {
+    for (index, item) in app.items.iter_mut().enumerate() {
+      // Файлы, догруженные после сохранения маски, видны вне изоляции.
+      item.appearance.hidden = self
+        .hidden
+        .get(index)
+        .copied()
+        .unwrap_or(app.isolation.is_some());
+    }
+    app.selected_item = self.selected;
+    app.workspace.layer_owner = self.layer_owner;
+  }
+}
+
+#[derive(PartialEq)]
+struct FileVisibility {
+  mask: FileMask,
+  isolation: Option<FileMask>,
+}
+
+impl FileVisibility {
+  fn capture(app: &DxfCanvasApp) -> Self {
+    Self {
+      mask: FileMask::capture(app),
+      isolation: app.isolation.clone(),
+    }
+  }
+
+  fn apply(self, app: &mut DxfCanvasApp) {
+    app.isolation = self.isolation;
+    self.mask.apply(app);
+  }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FileChange {
+  Hide(usize),
+  Show(usize),
+  Isolate(usize),
+  Restore,
+  ShowAll,
+}
+
+#[derive(PartialEq)]
+struct LayerMask {
+  visible: Vec<bool>,
+  isolation: Option<Vec<bool>>,
+}
+
+impl LayerMask {
+  fn capture(item: &DrawingItem) -> Self {
+    Self {
+      visible: item
+        .appearance
+        .layers
+        .iter()
+        .map(|layer| layer.visible)
+        .collect(),
+      isolation: item.appearance.layer_isolation.clone(),
+    }
+  }
+
+  fn apply(self, item: &mut DrawingItem) {
+    item.appearance.layer_isolation = self.isolation;
+    for (layer, visible) in item.appearance.layers.iter_mut().zip(self.visible) {
+      layer.visible = visible;
+    }
+  }
+}
+
 struct Removed {
   index: usize,
   item: DrawingItem,
   dimensions: Vec<(usize, Dimension)>,
-  selected: Option<usize>,
+  visibility: FileVisibility,
   tool: Tool,
 }
 
@@ -61,6 +151,8 @@ enum Action {
     selected: Option<usize>,
   },
   Removed(Box<Removed>),
+  Files(FileVisibility),
+  Layers(usize, LayerMask, Option<usize>),
   Dimension,
   ClearDimensions(Vec<Dimension>),
 }
@@ -214,6 +306,121 @@ impl DxfCanvasApp {
     }
   }
 
+  fn visibility_changed(&mut self) {
+    if self.visible_selection().is_none() {
+      self.selected_item = None;
+    }
+    self.reset_targets();
+    let tool = self.measurements.tool;
+    self.measurements.set_tool(tool);
+    self.recalculate_world_bounds();
+    self.refresh_checks();
+  }
+
+  pub(super) fn visible_selection(&self) -> Option<usize> {
+    self
+      .selected_item
+      .filter(|&i| self.items.get(i).is_some_and(DrawingItem::is_visible))
+  }
+
+  pub(super) fn visible_file_indices(&self) -> impl Iterator<Item = usize> + '_ {
+    self
+      .items
+      .iter()
+      .enumerate()
+      .filter(|(_, item)| item.is_visible())
+      .map(|(i, _)| i)
+  }
+
+  pub(super) fn change_files(&mut self, change: FileChange) {
+    self.finish_motion();
+    let before = FileVisibility::capture(self);
+    match change {
+      FileChange::Hide(index) => {
+        if self.isolation.is_some() {
+          return;
+        }
+        self.items[index].appearance.hidden = true;
+      }
+      FileChange::Show(index) => {
+        if self.isolation.is_some() {
+          return;
+        }
+        self.items[index].appearance.hidden = false;
+        self.selected_item = Some(index);
+      }
+      FileChange::Isolate(index) => {
+        if self.isolation.is_none() {
+          self.isolation = Some(before.mask.clone());
+        }
+        for (i, item) in self.items.iter_mut().enumerate() {
+          item.appearance.hidden = i != index;
+        }
+        self.selected_item = Some(index);
+      }
+      FileChange::Restore => {
+        if let Some(previous) = self.isolation.take() {
+          previous.apply(self);
+        }
+      }
+      FileChange::ShowAll => {
+        self.isolation = None;
+        for item in &mut self.items {
+          item.appearance.hidden = false;
+        }
+      }
+    }
+    if FileVisibility::capture(self) != before {
+      self.history.push(Action::Files(before));
+      self.visibility_changed();
+    }
+  }
+
+  pub(super) fn change_layers(&mut self, index: usize, change: crate::cad_render::LayerChange) {
+    use crate::cad_render::LayerChange;
+    self.finish_motion();
+    let item = &mut self.items[index];
+    let before = LayerMask::capture(item);
+    let appearance = &mut item.appearance;
+    match change {
+      LayerChange::Visible(i, visible) => appearance.layers[i].visible = visible,
+      LayerChange::All(visible) => {
+        for layer in &mut appearance.layers {
+          layer.visible = visible;
+        }
+        appearance.layer_isolation = None;
+      }
+      LayerChange::Reset => {
+        appearance.reset_layers();
+        appearance.layer_isolation = None;
+      }
+      LayerChange::Isolate(layer) => {
+        if appearance.layer_isolation.is_none() {
+          appearance.layer_isolation = Some(before.visible.clone());
+        }
+        for (i, entry) in appearance.layers.iter_mut().enumerate() {
+          entry.visible = i == layer;
+        }
+      }
+      LayerChange::Restore => {
+        if let Some(visible) = appearance.layer_isolation.take() {
+          for (layer, visible) in appearance.layers.iter_mut().zip(visible) {
+            layer.visible = visible;
+          }
+        }
+      }
+    }
+    if LayerMask::capture(item) != before {
+      self
+        .history
+        .push(Action::Layers(index, before, self.selected_item));
+      item.update_layer_bounds();
+      self.workspace.layer_owner = Some(index);
+      self.selected_item = Some(index);
+      self.visibility_changed();
+    }
+  }
+
   pub(super) fn remove_item(&mut self, index: usize) {
     if index >= self.items.len() {
       return;
@@ -230,10 +437,10 @@ impl DxfCanvasApp {
       .map(|(i, d)| (i, d.clone()))
       .collect();
     let removed = Removed {
+      visibility: FileVisibility::capture(self),
       item: self.items.remove(index),
       index,
       dimensions,
-      selected: self.selected_item,
       tool: self.measurements.tool,
     };
     self.history.push(Action::Removed(Box::new(removed)));
@@ -245,6 +452,20 @@ impl DxfCanvasApp {
       self.diagnostics.reports.remove(index);
     }
     self.selected_item = without_index(self.selected_item, index);
+    self.workspace.layer_owner = without_index(self.workspace.layer_owner, index);
+    if let Some(previous) = &mut self.isolation {
+      if index < previous.hidden.len() {
+        previous.hidden.remove(index);
+      }
+      previous.selected = without_index(previous.selected, index);
+      previous.layer_owner = without_index(previous.layer_owner, index);
+      if self.items.iter().all(|item| item.appearance.hidden)
+        && let Some(previous) = self.isolation.take()
+      {
+        previous.apply(self);
+        self.refresh_checks();
+      }
+    }
     self.reset_targets();
     self.recalculate_world_bounds();
     if self.items.is_empty() {
@@ -271,7 +492,7 @@ impl DxfCanvasApp {
     for (position, dimension) in removed.dimensions {
       self.measurements.completed.insert(position, dimension);
     }
-    self.selected_item = removed.selected;
+    removed.visibility.apply(self);
     self.measurements.set_tool(removed.tool);
     self.refresh_checks();
   }
@@ -326,6 +547,19 @@ impl DxfCanvasApp {
         self.needs_layout = false;
       }
       Action::Removed(removed) => self.restore_removed(*removed),
+      Action::Files(previous) => {
+        previous.apply(self);
+        self.visibility_changed();
+        return;
+      }
+      Action::Layers(index, previous, selected) => {
+        previous.apply(&mut self.items[index]);
+        self.items[index].update_layer_bounds();
+        self.selected_item = selected;
+        self.workspace.layer_owner = Some(index);
+        self.visibility_changed();
+        return;
+      }
       Action::Dimension => self.measurements.undo(),
       Action::ClearDimensions(dimensions) => self.measurements.completed = dimensions,
     }
@@ -375,6 +609,224 @@ mod workspace_tests {
         ],
       );
     }
+  }
+
+  fn layered_app() -> DxfCanvasApp {
+    use crate::cad_scene::{EntityStyle, Layer};
+    use crate::geometry::{MeasureCurve, Primitive, RoundCurve};
+    let mut app = focus_test_app();
+    app.diagnostics.clear();
+    let target = &mut app.items[1];
+    target.appearance.layers = ["Линия", "Окружность", "Отключён в DXF"]
+      .into_iter()
+      .enumerate()
+      .map(|(index, name)| Layer {
+        name: name.into(),
+        color: Color32::BLUE,
+        count: 1,
+        visible: index < 2,
+        initial_visible: index < 2,
+        locked: false,
+      })
+      .collect();
+    target.appearance.styles = (0..3)
+      .map(|layer| EntityStyle {
+        layer,
+        ..Default::default()
+      })
+      .collect();
+    let circle = RoundCurve {
+      center: Point::new(75.0, 25.0),
+      radius: 10.0,
+      start: 0.0,
+      sweep: std::f64::consts::TAU,
+      approximate: false,
+    };
+    target.primitives.push(Primitive::Path {
+      points: (0..64)
+        .map(|i| circle.point_at(i as f64 * circle.sweep / 64.0))
+        .collect(),
+      closed: true,
+      curves: vec![MeasureCurve::Round(circle)],
+    });
+    target
+      .primitives
+      .push(Primitive::Point(Point::new(2000.0, 2000.0)));
+    target.update_layer_bounds();
+    app.recalculate_world_bounds();
+    app
+  }
+
+  #[test]
+  fn hidden_file_cannot_be_picked_snapped_aligned_fitted_measured_or_rearranged() {
+    let mut app = layered_app();
+    let view = ViewTransform::new(4.0, Pos2::ZERO);
+    let on_circle = view.world_to_screen(app.items[1].world_point(Point::new(85.0, 25.0)));
+    let inside = view.world_to_screen(app.items[1].world_point(Point::new(75.0, 25.0)));
+    let snap = view.world_to_screen(app.items[1].world_point(Point::new(20.0, 30.0)));
+    assert_eq!(
+      crate::measurement::pick_round(&app.items, view, on_circle, true)
+        .unwrap()
+        .item,
+      1
+    );
+    assert_eq!(hit_test_items(&app.items, view, inside), Some(1));
+    app.selected_item = Some(1);
+    app.measurement_click(view, snap);
+    assert!(app.measurements.has_draft());
+    let before = format!("{:?}", app.items[1]);
+    let dimensions = format!("{:?}", app.measurements.completed);
+    app.change_files(FileChange::Hide(1));
+    assert!(app.selected_item.is_none());
+    assert!(!app.measurements.has_draft());
+    assert_eq!(app.world_bounds, Some(app.items[0].placed_bounds()));
+    assert!(hit_test_items(&app.items, view, inside).is_none());
+    assert!(crate::measurement::snap_point(&app.items, view, snap, None).is_none());
+    assert!(crate::measurement::snap_point(&app.items, view, snap, Some(1)).is_none());
+    assert!(crate::measurement::pick_round(&app.items, view, on_circle, true).is_none());
+    for (tool, point) in [
+      (Tool::Align, snap),
+      (Tool::Region, inside),
+      (Tool::Diameter, on_circle),
+      (Tool::Linear, snap),
+    ] {
+      app.measurements.set_tool(tool);
+      app.measurement_click(view, point);
+      assert!(!app.measurements.has_draft());
+    }
+    let hidden = format!("{:?}", app.items[1]);
+    app.perform_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0)));
+    assert_eq!(format!("{:?}", app.items[1]), hidden);
+    app.undo_active_tool();
+    app.undo_active_tool();
+    assert_eq!(app.selected_item, Some(1));
+    assert_eq!(format!("{:?}", app.items[1]), before);
+    assert_eq!(format!("{:?}", app.measurements.completed), dimensions);
+  }
+
+  #[test]
+  fn file_isolation_preserves_masks_and_selection_through_deletion_and_undo() {
+    let mut app = layered_app();
+    let mut third = app.items[0].clone();
+    third.name = app.items[1].name.clone();
+    third.path = PathBuf::from("other/target.dxf");
+    third.offset = Point::new(830.0, 230.0);
+    app.items.push(third);
+    app.change_files(FileChange::Hide(2));
+    app.selected_item = Some(0);
+    let previous = format!("{:?}", app.items);
+    app.change_files(FileChange::Isolate(1));
+    app.remove_item(0);
+    assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [0]);
+    assert_eq!(app.selected_item, Some(0));
+    assert_eq!(app.measurements.completed[0].item, 0);
+    app.undo_active_tool();
+    assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [1]);
+    assert_eq!(app.selected_item, Some(1));
+    assert_eq!(app.measurements.completed[0].item, 1);
+    app.remove_item(1);
+    assert!(app.isolation.is_none());
+    assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [0]);
+    assert_eq!(app.selected_item, Some(0));
+    assert!(app.measurements.completed.is_empty());
+    app.undo_active_tool();
+    assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [1]);
+    assert_eq!(app.measurements.completed[0].item, 1);
+    app.change_files(FileChange::Restore);
+    assert_eq!(app.selected_item, Some(0));
+    assert_eq!(format!("{:?}", app.items), previous);
+    app.undo_active_tool();
+    assert_eq!(app.selected_item, Some(1));
+    assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [1]);
+    app.undo_active_tool();
+    assert_eq!(format!("{:?}", app.items), previous);
+  }
+
+  #[test]
+  fn layer_isolation_changes_snap_bounds_and_restores_custom_visibility() {
+    use crate::cad_render::LayerChange;
+    let mut app = layered_app();
+    app.selected_item = Some(1);
+    let target = &app.items[1];
+    let view = ViewTransform::new(4.0, Pos2::ZERO);
+    let snap = view.world_to_screen(target.world_point(Point::new(20.0, 30.0)));
+    let circle = view.world_to_screen(target.world_point(Point::new(85.0, 25.0)));
+    app.change_layers(1, LayerChange::Visible(0, false));
+    let previous = format!("{:?}", app.items);
+    app.change_layers(1, LayerChange::Isolate(0));
+    assert_eq!(app.items[1].canvas_bounds().width(), 10.0);
+    assert!(crate::measurement::snap_point(&app.items, view, snap, None).is_some());
+    assert!(crate::measurement::pick_round(&app.items, view, circle, true).is_none());
+    assert!(hit_test_items(&app.items, view, circle).is_none());
+    app.change_layers(1, LayerChange::Isolate(2));
+    app.change_layers(1, LayerChange::Restore);
+    assert_eq!(format!("{:?}", app.items), previous);
+    assert!(crate::measurement::snap_point(&app.items, view, snap, None).is_none());
+    assert!(crate::measurement::pick_round(&app.items, view, circle, true).is_some());
+    app.change_layers(1, LayerChange::All(false));
+    assert_eq!(app.visible_file_indices().collect::<Vec<_>>(), [0]);
+    assert_eq!(app.selected_item, None);
+    app.undo_active_tool();
+    assert_eq!(app.selected_item, Some(1));
+    assert_eq!(format!("{:?}", app.items), previous);
+    assert_eq!(app.measurements.completed.len(), 1);
+  }
+
+  #[test]
+  fn hidden_results_do_not_navigate_or_reappear_in_check_before_restore() {
+    let mut app = focus_test_app();
+    let context = egui::Context::default();
+    assert!(app.diagnostics.select(1, 0));
+    let wait_for_reports = |app: &mut DxfCanvasApp| {
+      let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+      while app.checking.is_busy() {
+        if let Some(result) = app.checking.poll(&context, &app.items) {
+          app.diagnostics.reports = result.unwrap();
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+      }
+    };
+    app.change_files(FileChange::Hide(1));
+    assert!(app.diagnostics.take_focus_request().is_none());
+    assert!(app.diagnostics.selected.is_none());
+    wait_for_reports(&mut app);
+    assert_eq!(app.diagnostics.reports.len(), 2);
+    assert!(app.diagnostics.reports[1].findings.is_empty());
+    assert!(!app.diagnostics.select(1, 0));
+    app.undo_active_tool();
+    wait_for_reports(&mut app);
+    assert_eq!(app.diagnostics.reports.len(), 2);
+    assert!(app.diagnostics.select(1, 0));
+  }
+
+  #[test]
+  fn canvas_can_restore_when_every_file_is_hidden() {
+    let mut app = layered_app();
+    app.change_files(FileChange::Hide(0));
+    app.change_files(FileChange::Hide(1));
+    assert!(app.world_bounds.is_none());
+    let context = egui::Context::default();
+    let rect = frame(&mut app, &context, vec![]);
+    let pos = rect.center();
+    for pressed in [true, false] {
+      let _ = frame(
+        &mut app,
+        &context,
+        vec![
+          Event::PointerMoved(pos),
+          Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+          },
+        ],
+      );
+    }
+    assert_eq!(app.visible_file_indices().count(), 2);
+    assert!(app.world_bounds.is_some());
+    assert_eq!(app.measurements.completed.len(), 1);
   }
 
   #[test]
