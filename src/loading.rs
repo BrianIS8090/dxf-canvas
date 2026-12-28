@@ -247,12 +247,17 @@ pub fn is_supported_drawing(path: &Path) -> bool {
   is_dxf(path) || is_dwg(path)
 }
 
-fn path_key(path: &Path) -> PathBuf {
-  // Без обращения к диску: сетевой путь не должен задерживать первый кадр со спиннером.
-  let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+// Ключ должен совпадать при импорте, возврате после удаления и проверке файла проекта.
+// Обращение к диску здесь задерживало бы интерфейс на сетевых путях.
+pub(crate) fn absolute_path_key(path: &Path) -> std::io::Result<PathBuf> {
+  let absolute = std::path::absolute(path)?;
   #[cfg(windows)]
   let absolute = PathBuf::from(absolute.to_string_lossy().to_lowercase());
-  absolute
+  Ok(absolute)
+}
+
+pub(crate) fn path_key(path: &Path) -> PathBuf {
+  absolute_path_key(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]

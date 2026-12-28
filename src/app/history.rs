@@ -182,7 +182,6 @@ enum Action {
 pub(super) struct History {
   actions: VecDeque<Action>,
   motion: Option<Motion>,
-  truncated: bool,
 }
 
 impl History {
@@ -198,7 +197,6 @@ impl History {
         >= REMOVAL_LIMIT
     {
       while let Some(oldest) = self.actions.pop_front() {
-        self.truncated = true;
         if matches!(oldest, Action::Removed(_)) {
           break;
         }
@@ -206,7 +204,6 @@ impl History {
     }
     if self.actions.len() >= STEP_LIMIT {
       self.actions.pop_front();
-      self.truncated = true;
     }
     self.actions.push_back(action);
   }
@@ -621,25 +618,55 @@ impl DxfCanvasApp {
     self.interaction = None;
   }
 
-  fn restore_removed(&mut self, removed: Removed) {
+  fn restore_removed(&mut self, removed: Removed) -> Result<(), String> {
     let index = removed.index;
+    let key = crate::loading::path_key(&removed.item.path);
+    let reimported = self
+      .items
+      .iter()
+      .position(|item| crate::loading::path_key(&item.path) == key);
+    if let Some(current) = reimported {
+      let original = removed.item.appearance.spaces.source;
+      if original.is_none() || original != self.items[current].appearance.spaces.source {
+        return Err(format!(
+          "Чертёж {} изменился после удаления. На холсте оставлена новая версия. Прежние размеры не перенесены. Более ранние действия отменить нельзя.",
+          removed.item.path.display()
+        ));
+      }
+      // Повторно открытый экземпляр уступает место исходному вместе с его листами.
+      // Действия, выполненные после повторной загрузки, к этому моменту уже отменены.
+      self.items.remove(current);
+    }
+    self.items.insert(index, removed.item);
+    // За один проход учитываем и извлечение повторного экземпляра, и возврат
+    // исходного на прежнее место. Остальные загруженные файлы сохраняют порядок.
+    let remap = |i| {
+      let next = match reimported {
+        Some(current) => without_index(Some(i), current)?,
+        None => i,
+      };
+      Some(next + usize::from(next >= index))
+    };
     self.diagnostics.options.file = match self.diagnostics.options.file {
-      Some(i) => Some(i + usize::from(i >= index)),
+      Some(i) => Some(remap(i).unwrap_or(index)),
       None if removed.checked_file == Some(index) => Some(index),
       None => None,
     };
-    self.items.insert(index, removed.item);
-    for dimension in &mut self.measurements.completed {
-      if dimension.item >= index {
-        dimension.item += 1;
+    self.measurements.completed.retain_mut(|dimension| {
+      if let Some(owner) = remap(dimension.item) {
+        dimension.item = owner;
+        true
+      } else {
+        false
       }
-    }
+    });
     self.restore_dimensions(removed.dimensions);
-    self.remap_inactive_dimensions(|i| Some(i + usize::from(i >= index)));
+    self.remap_inactive_dimensions(remap);
     self.inactive_dimensions.extend(removed.inactive);
     removed.visibility.apply(self);
     self.measurements.set_tool(removed.tool);
     self.refresh_checks();
+    Ok(())
   }
 
   pub(super) fn refresh_checks(&mut self) {
@@ -654,7 +681,6 @@ impl DxfCanvasApp {
     self.measurements.has_draft()
       || self.history.motion.is_some()
       || !self.history.actions.is_empty()
-      || (!self.history.truncated && !self.measurements.completed.is_empty())
   }
 
   pub(super) fn undo_active_tool(&mut self) {
@@ -663,14 +689,12 @@ impl DxfCanvasApp {
       return;
     }
     self.finish_motion();
-    self.measurements.notice = None;
+    // Загруженные размеры входят в сохранённое состояние. Удалять размер
+    // можно лишь при отмене команды его построения в текущем сеансе.
     let Some(action) = self.history.actions.pop_back() else {
-      // Восстановленные при открытии размеры могут существовать до первого шага.
-      if !self.history.truncated {
-        self.measurements.undo();
-      }
       return;
     };
+    self.measurements.notice = None;
     match action {
       Action::Transform(before, selected) => {
         before.restore(&mut self.items);
@@ -693,7 +717,14 @@ impl DxfCanvasApp {
         self.needs_layout = false;
         self.refresh_area_check();
       }
-      Action::Removed(removed) => self.restore_removed(*removed),
+      Action::Removed(removed) => {
+        if let Err(error) = self.restore_removed(*removed) {
+          // У старых команд другие владельцы и нумерация. Текущая сцена остаётся целиком.
+          self.history = History::default();
+          self.errors.push(error);
+          return;
+        }
+      }
       Action::Files(previous) => {
         previous.apply(self);
         self.visibility_changed();
