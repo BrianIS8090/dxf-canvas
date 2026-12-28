@@ -164,6 +164,28 @@ fn heavy_reference_groups_navigation_and_hidden_layers() {
       assert_eq!(report.row(Some(kind), row), Some(original));
     }
   }
+  let short = Some(IssueKind::ShortSegment);
+  let mut owners = std::collections::HashSet::new();
+  let mut sum = 0;
+  let mut longest = 0;
+  for row in 0..report.objects.count(short) {
+    let members = report.objects.members(short, row);
+    let owner = report.sources[members[0]].unwrap();
+    assert!(owners.insert(owner));
+    for (within, &original) in members.iter().enumerate() {
+      assert!(matches!(report.findings[original].marker,
+        Marker::Curve { primitive, .. } if primitive == owner));
+      assert_eq!(report.objects.locate(short, original), Some((row, within)));
+    }
+    sum += members.len();
+    longest = longest.max(members.len());
+  }
+  println!(
+    "Коротких участков {sum}, объектов {}, максимум в группе {longest}",
+    owners.len()
+  );
+  assert_eq!((sum, owners.len(), longest), (336_803, 1_866, 721));
+  assert_eq!(report.filtered_count(short), sum);
   for finding in 0..total {
     assert!(state.navigate(true));
     assert_eq!(
@@ -174,6 +196,15 @@ fn heavy_reference_groups_navigation_and_hidden_layers() {
   assert_eq!(state.navigation_position(), (total, total));
   assert!(state.navigate(true));
   assert_eq!(state.navigation_position(), (1, total));
+  state.set_filter(short);
+  state.clear_selection();
+  for row in 0..sum {
+    let source = state.reports[0].row(short, row).unwrap();
+    assert!(state.navigate(true));
+    assert_eq!(state.selected.unwrap().finding, source);
+  }
+  assert_eq!(state.navigation_position(), (sum, sum));
+  state.clear_selection();
   // В счётчик слоя также входят подписи и оформление. Для проверки выбираем
   // именно слой с наибольшим числом диагностированных коротких участков.
   let mut per_layer = vec![0usize; item.appearance.layers.len()];
@@ -371,8 +402,28 @@ fn heavy_reference_checks_performance() {
   let bounds = item.placed_bounds();
   let scale = (980. / bounds.width()).min(750. / bounds.height()) as f32;
   let view = ViewTransform::centered(scale, egui::pos2(490., 410.), bounds.center());
+  let filter = Some(IssueKind::ShortSegment);
+  let largest = (0..report.objects.count(filter))
+    .map(|row| report.objects.members(filter, row))
+    .max_by_key(|group| group.len())
+    .unwrap();
+  let middle = largest[largest.len() / 2];
   // Повторяем замер 0.9.15 с подготовкой сеток на процессоре. Первые три кадра прогревают шрифты.
-  for mode in ["чертёж", "подсветка", "панель", "вместе"] {
+  for mode in [
+    "чертёж",
+    "подсветка",
+    "панель",
+    "вместе",
+    "группы свёрнуты",
+    "группа раскрыта",
+  ] {
+    if mode == "группы свёрнуты" {
+      state.set_filter(filter);
+    }
+    if mode == "группа раскрыта" {
+      assert!(state.select(0, middle));
+    }
+    let selected = state.selected.map(|selection| selection.finding);
     let mut times = Vec::new();
     for i in 0..15 {
       let started = Instant::now();
@@ -388,11 +439,20 @@ fn heavy_reference_checks_performance() {
           if matches!(mode, "подсветка" | "вместе") {
             crate::diagnostics_ui::paint_report(ui.painter(), &item, &state.reports[0], view, None);
           }
-          if matches!(mode, "панель" | "вместе") {
+          if matches!(
+            mode,
+            "панель" | "вместе" | "группы свёрнуты" | "группа раскрыта"
+          ) {
             ui.set_width(280.);
             egui::ScrollArea::vertical().show(ui, |ui| {
               crate::diagnostics_ui::show_legend(ui, &mut state);
-              crate::diagnostics_ui::show_file_report(ui, &state.reports[0], 0, None, None);
+              crate::diagnostics_ui::show_file_report(
+                ui,
+                &state.reports[0],
+                0,
+                selected,
+                state.filter,
+              );
             });
           }
         },

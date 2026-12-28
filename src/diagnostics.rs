@@ -11,7 +11,7 @@ pub const JOIN_TOLERANCE: f64 = 0.01;
 pub const SHORT_LENGTH: f64 = 0.1;
 const DUPLICATE_TOLERANCE: f64 = 0.001;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IssueKind {
   OpenContour,
   UnjoinedContour,
@@ -226,6 +226,88 @@ struct FindingGroup {
   markers: crate::spatial::SpatialIndex,
 }
 
+/// Порядок строк панели независим от исходной нумерации замечаний.
+/// Сохраняем только номера и диапазоны, тексты остаются в findings.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ObjectRows {
+  ranges: Vec<std::ops::Range<usize>>,
+  by_kind: [Vec<usize>; IssueKind::ALL.len()],
+  members: Vec<usize>,
+  row_for: Vec<usize>,
+}
+
+impl ObjectRows {
+  fn build(findings: &[Finding], sources: &[Option<usize>]) -> Self {
+    let mut rows = Self {
+      row_for: Vec::with_capacity(findings.len()),
+      members: vec![0; findings.len()],
+      ..Default::default()
+    };
+    let mut owners = HashMap::new();
+    for (finding, &source) in findings.iter().zip(sources) {
+      let next = rows.ranges.len();
+      let row = source.map_or(next, |primitive| {
+        *owners.entry((finding.kind, primitive)).or_insert(next)
+      });
+      if row == next {
+        rows.ranges.push(0..0);
+        rows.by_kind[finding.kind as usize].push(row);
+      }
+      rows.ranges[row].end += 1;
+      rows.row_for.push(row);
+    }
+    // Выделяем один непрерывный массив для всех групп, включая одиночные
+    // записи. Порядок внутри каждой группы совпадает с исходным списком.
+    let mut start = 0;
+    for range in &mut rows.ranges {
+      let length = range.end;
+      *range = start..start;
+      start += length;
+    }
+    for (finding, &row) in rows.row_for.iter().enumerate() {
+      let range = &mut rows.ranges[row];
+      rows.members[range.end] = finding;
+      range.end += 1;
+    }
+    rows
+  }
+
+  pub fn count(&self, filter: Option<IssueKind>) -> usize {
+    filter.map_or(self.ranges.len(), |kind| self.by_kind[kind as usize].len())
+  }
+
+  pub fn members(&self, filter: Option<IssueKind>, row: usize) -> &[usize] {
+    let entry = filter.map_or(row, |kind| self.by_kind[kind as usize][row]);
+    &self.members[self.ranges[entry].clone()]
+  }
+
+  pub fn locate(&self, filter: Option<IssueKind>, finding: usize) -> Option<(usize, usize)> {
+    let entry = *self.row_for.get(finding)?;
+    let row = match filter {
+      Some(kind) => self.by_kind[kind as usize].binary_search(&entry).ok()?,
+      None => entry,
+    };
+    let member = self.members[self.ranges[entry].clone()]
+      .binary_search(&finding)
+      .ok()?;
+    Some((row, member))
+  }
+}
+
+/// Панель хранит только метку отчёта и номер последнего явного перехода.
+/// Даже при повторном использовании позиции файла новый отчёт получает свою метку.
+#[derive(Debug, Default)]
+pub(crate) struct ReportView {
+  pub identity: std::sync::Arc<()>,
+  pub navigation: u64,
+}
+
+impl Clone for ReportView {
+  fn clone(&self) -> Self {
+    Self::default()
+  }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DiagnosticReport {
   pub findings: Vec<Finding>,
@@ -233,6 +315,11 @@ pub struct DiagnosticReport {
   pub profile: CheckProfile,
   pub skipped: bool,
   pub limited: bool,
+  pub(crate) objects: ObjectRows,
+  pub(crate) view: ReportView,
+  /// Номер конкретного экземпляра в текущем пространстве. У контакта
+  /// двух объектов и общего предупреждения единственного владельца нет.
+  pub(crate) sources: Vec<Option<usize>>,
   groups: [FindingGroup; IssueKind::ALL.len()],
 }
 
@@ -282,12 +369,27 @@ impl DiagnosticReport {
   }
 
   pub(crate) fn add(&mut self, kind: IssueKind, marker: Marker, detail: String) {
-    self.groups[kind as usize].rows.push(self.findings.len());
-    self.findings.push(Finding {
-      kind,
-      marker,
-      detail,
-    });
+    let primitive = match &marker {
+      Marker::Curve { primitive, .. } | Marker::Primitive(primitive) => Some(*primitive),
+      Marker::Contour(indices) if indices.len() == 1 => Some(indices[0]),
+      _ => None,
+    };
+    self.push(
+      Finding {
+        kind,
+        marker,
+        detail,
+      },
+      primitive,
+    );
+  }
+
+  fn push(&mut self, finding: Finding, primitive: Option<usize>) {
+    self.groups[finding.kind as usize]
+      .rows
+      .push(self.findings.len());
+    self.sources.push(primitive);
+    self.findings.push(finding);
   }
 
   /// Сохраняем исходную нумерацию для переходов. Пространственный индекс
@@ -295,9 +397,18 @@ impl DiagnosticReport {
   pub(crate) fn prepare(&mut self, item: &DrawingItem, area: Option<Bounds>) {
     if let Some(area) = area {
       let area = area::CheckArea::new(item, area);
-      self
-        .findings
-        .retain(|finding| area.contains_marker(item, &finding.marker));
+      let mut source = 0;
+      let mut kept = 0;
+      self.findings.retain(|finding| {
+        let visible = area.contains_marker(item, &finding.marker);
+        if visible {
+          self.sources[kept] = self.sources[source];
+          kept += 1;
+        }
+        source += 1;
+        visible
+      });
+      self.sources.truncate(kept);
       for group in &mut self.groups {
         group.rows.clear();
       }
@@ -305,6 +416,8 @@ impl DiagnosticReport {
         self.groups[finding.kind as usize].rows.push(row);
       }
     }
+    self.objects = ObjectRows::build(&self.findings, &self.sources);
+    self.view = ReportView::default();
     for group in &mut self.groups {
       let mut file_marker = false;
       let visible = group.rows.iter().filter_map(|&row| {
@@ -447,6 +560,8 @@ impl DiagnosticsState {
       return false;
     }
     let selection = DiagnosticSelection { item, finding };
+    let view = &mut self.reports[item].view;
+    view.navigation = view.navigation.wrapping_add(1);
     self.selected = Some(selection);
     self.focus_request = Some(selection);
     true
@@ -664,16 +779,19 @@ pub(crate) fn analyze_scoped(
     {
       continue;
     }
-    report.add(
-      IssueKind::OpenContour,
-      Marker::Point(*point),
-      format!(
-        "Свободный конец: X {:.3}, Y {:.3} {}. Не найден стык в пределах 0,01 {}.",
-        point.x * factor,
-        point.y * factor,
-        item.units.label(),
-        item.units.label()
-      ),
+    report.push(
+      Finding {
+        kind: IssueKind::OpenContour,
+        marker: Marker::Point(*point),
+        detail: format!(
+          "Свободный конец: X {:.3}, Y {:.3} {}. Не найден стык в пределах 0,01 {}.",
+          point.x * factor,
+          point.y * factor,
+          item.units.label(),
+          item.units.label()
+        ),
+      },
+      Some(primitive),
     );
   }
   let (contours, touches) = separate_contours(
@@ -703,8 +821,8 @@ pub(crate) fn analyze_scoped(
       point.x * factor, point.y * factor, item.units.label()
     ));
   }
-  for finding in intersections.findings {
-    report.add(finding.kind, finding.marker, finding.detail);
+  for (finding, primitive) in intersections.findings {
+    report.push(finding, primitive);
   }
   if intersections.limited {
     report.limited = true;
@@ -717,7 +835,7 @@ pub(crate) fn analyze_scoped(
 
 #[derive(Default)]
 struct Intersections {
-  findings: Vec<Finding>,
+  findings: Vec<(Finding, Option<usize>)>,
   attached: HashMap<usize, Vec<Point>>,
   limited: bool,
 }
@@ -772,20 +890,23 @@ fn intersections(item: &DrawingItem, tolerance: f64) -> Intersections {
     if !seen.insert(key) {
       continue;
     }
-    result.findings.push(Finding {
-      kind,
-      marker,
-      detail: format!(
-        "{approximation}Элементы {} и {}: {}. Проверьте назначение этих линий.",
-        a.primitive + 1,
-        b.primitive + 1,
-        if kind == IssueKind::Intersection {
-          "пересечение или касание участка"
-        } else {
-          "частично совпадающая геометрия"
-        }
-      ),
-    });
+    result.findings.push((
+      Finding {
+        kind,
+        marker,
+        detail: format!(
+          "{approximation}Элементы {} и {}: {}. Проверьте назначение этих линий.",
+          a.primitive + 1,
+          b.primitive + 1,
+          if kind == IssueKind::Intersection {
+            "пересечение или касание участка"
+          } else {
+            "частично совпадающая геометрия"
+          }
+        ),
+      },
+      (a.primitive == b.primitive).then_some(a.primitive),
+    ));
   }
   result
 }

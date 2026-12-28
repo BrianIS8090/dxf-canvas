@@ -81,6 +81,7 @@ impl CheckSource {
 }
 
 impl CheckJob {
+  #[cfg(test)]
   pub fn request(&mut self) {
     if !self.is_busy() {
       self.options = CheckOptions::default();
