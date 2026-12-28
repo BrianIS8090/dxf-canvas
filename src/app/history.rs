@@ -957,6 +957,92 @@ mod workspace_tests {
   }
 
   #[test]
+  fn workspace_remove_first_append_namesake_then_undo_keeps_space_owners_and_check_target() {
+    let context = egui::Context::default();
+    for checked_file in [0, 2] {
+      let mut app = multiple_spaces();
+      app.items[0] = app.items[1].clone();
+      app.items[0].path = PathBuf::from("first/совпадение.dxf");
+      app.items[0].offset = Point::default();
+      let before: Vec<_> = app.items.iter().map(|item| item.path.clone()).collect();
+      for index in 0..3 {
+        for space in 0..2 {
+          let length = 10.0 * (index + 1) as f64 + space as f64;
+          let dimension = Dimension::linear(
+            index,
+            Point::default(),
+            Point::new(length, 0.0),
+            Point::new(5.0, 12.0),
+          );
+          app
+            .set_space_dimensions(index, space, vec![dimension])
+            .unwrap();
+        }
+      }
+      app.selected_item = Some(2);
+      app.diagnostics.enabled = true;
+      app.diagnostics.options.file = Some(checked_file);
+      app.remove_item(0);
+      checked(&mut app);
+      assert_eq!(
+        app.diagnostics.options.file,
+        if checked_file == 0 { None } else { Some(1) }
+      );
+      assert_eq!(app.selected_item, Some(1));
+      let directory = tempfile::tempdir().unwrap();
+      let path = directory.path().join("совпадение.dxf");
+      crate::test_fixtures::diagnostics_drawing()
+        .save_file(&path)
+        .unwrap();
+      app.add_paths(vec![path.clone()]);
+      let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+      while app.imports.is_busy() {
+        app.poll_imports(&context);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+      }
+      checked(&mut app);
+      assert!(app.errors.is_empty());
+      assert_eq!(app.items.len(), 3);
+      assert!(app.items.iter().all(|item| item.name == "совпадение"));
+      assert_eq!(app.selected_item, Some(2));
+      // Первым шагом возвращаем смену вкладки. Само добавление файла оставляем на холсте.
+      app.switch_space(1, 1).unwrap();
+      checked(&mut app);
+      assert_eq!(app.dimensions_for_space(1, 1).next().unwrap().value(), 31.0);
+      app.undo_active_tool();
+      checked(&mut app);
+      assert_eq!(app.items.len(), 3);
+      assert_eq!(app.items[1].appearance.spaces.active, 0);
+      assert_eq!(app.items[2].path, path);
+      app.undo_active_tool();
+      checked(&mut app);
+      assert_eq!(app.items.len(), 4);
+      assert_eq!(app.selected_item, Some(2));
+      assert_eq!(app.diagnostics.options.file, Some(checked_file));
+      assert_eq!(app.diagnostics.reports.len(), 4);
+      for (index, report) in app.diagnostics.reports.iter().enumerate() {
+        assert_eq!(report.skipped, index != checked_file);
+      }
+      for (index, source) in before.iter().enumerate() {
+        assert_eq!(&app.items[index].path, source);
+        for space in 0..2 {
+          let dimensions: Vec<_> = app.dimensions_for_space(index, space).collect();
+          assert_eq!(dimensions.len(), 1);
+          assert_eq!(dimensions[0].item, index);
+          assert_eq!(
+            dimensions[0].value(),
+            10.0 * (index + 1) as f64 + space as f64
+          );
+        }
+      }
+      assert_eq!(app.items[3].path, path);
+      assert_eq!(app.dimensions_for_space(3, 0).count(), 0);
+      assert_eq!(app.dimensions_for_space(3, 1).count(), 0);
+    }
+  }
+
+  #[test]
   fn workspace_switching_a_sheet_never_displays_model_dimensions_on_paper() {
     let mut app = multiple_spaces();
     app.switch_space(1, 1).unwrap();

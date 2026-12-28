@@ -40,6 +40,7 @@ struct CheckSource {
   visible: bool,
   bounds: Bounds,
   layers: Vec<bool>,
+  layer_isolation: Option<Vec<bool>>,
   styles: Vec<bool>,
   placement: Option<[crate::geometry::Point; 4]>,
 }
@@ -67,6 +68,7 @@ impl CheckSource {
         .iter()
         .map(|layer| layer.visible)
         .collect(),
+      layer_isolation: item.appearance.layer_isolation.clone(),
       styles: item
         .appearance
         .styles
@@ -221,6 +223,7 @@ fn snapshot(item: &DrawingItem) -> DrawingItem {
     appearance: Appearance {
       elevations: item.appearance.elevations.clone(),
       layers: item.appearance.layers.clone(),
+      layer_isolation: item.appearance.layer_isolation.clone(),
       styles: item.appearance.styles.clone(),
       ..Default::default()
     },
