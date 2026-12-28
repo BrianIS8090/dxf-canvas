@@ -276,7 +276,7 @@
 
 ## Сборка из исходников
 
-Нужны Rust stable, инструменты C++ MSVC из Visual Studio Build Tools, Windows SDK и .NET SDK **10.0.302** для сборки встроенного конвертера. Используется NativeAOT — предварительная компиляция в автономный EXE, поэтому пользователю .NET не нужен. Для Windows используйте цель `x86_64-pc-windows-msvc`. Другие платформы не проверялись.
+Нужны Rust stable, инструменты C++ MSVC из Visual Studio Build Tools, Windows SDK и .NET SDK **10.0.405**. Встроенный конвертер DWG использует .NET **10.0.16** и NativeAOT — предварительную компиляцию в автономный EXE. Пользователю устанавливать .NET не нужно. Для Windows используйте цель `x86_64-pc-windows-msvc`. Другие платформы не проверялись.
 
 ```powershell
 git clone https://github.com/BrianIS8090/dxf-canvas.git
