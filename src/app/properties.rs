@@ -3,7 +3,7 @@ use crate::{
   cad_scene::SpaceInfo,
   diagnostics::CheckProfile,
   geometry::LengthUnit,
-  measurement::{DimensionKind, level_label},
+  measurement::{DimensionKind, level_label, region_labels},
   region::{RegionElevation, RegionMeasurement},
 };
 
@@ -191,13 +191,20 @@ impl DxfCanvasApp {
         .on_hover_text(item.path.display().to_string());
       ui.strong(format!("{} → {}", short_unit(item.units), short_unit(units)));
       ui.label(description(units));
-      ui.label("На всех вкладках изменится физический размер чертежа. Длины, диаметры и радиусы пересчитаются. Углы и ручной масштаб сохранятся.");
+      if units.factor() == item.units.factor() {
+        ui.label("На всех вкладках изменятся единицы подписей. Размер чертежа и числовой допуск останутся прежними.");
+      } else {
+        ui.label("На всех вкладках изменится физический размер чертежа. Длины, диаметры и радиусы пересчитаются. Углы и ручной масштаб сохранятся.");
+      }
       if regions > 0 {
         ui.colored_label(Palette::get(context).warning, format!(
           "Изменится допуск стыков и высот. Будут сняты замеры площади и длины реза на всех вкладках этого файла — {regions}. Измерьте области заново."
         ));
       }
-      ui.label("Проверка геометрии обновится. Исходный файл останется прежним. Ctrl+Z вернёт прежние единицы и замеры.");
+      if self.diagnostics.enabled {
+        ui.label("Проверка геометрии запустится заново.");
+      }
+      ui.label("Исходный файл останется прежним. Ctrl+Z вернёт прежние единицы и замеры.");
       ui.horizontal_wrapped(|ui| {
         cancel = ui.button("Отмена").clicked();
         apply = ui.button("Применить").clicked();
@@ -240,22 +247,16 @@ fn region_summary(
   ui.strong(title).on_hover_text(
     "Одна область по видимым при замере слоям. Для другой детали укажите новую точку.",
   );
-  let unit = item.units.label();
-  let f = item.units.factor();
+  let labels = region_labels(item, region);
+  let unit = labels.unit;
   let prefix = if region.approximate { "≈ " } else { "" };
-  ui.label(format!(
-    "Площадь S {prefix}{} {unit}²",
-    number(region.area * f * f)
-  ));
+  ui.label(format!("Площадь S {prefix}{} {unit}²", labels.area));
   let length = if region.contour_only {
     "Периметр"
   } else {
     "Длина реза"
   };
-  ui.label(format!(
-    "{length} P {prefix}{} {unit}",
-    number(region.perimeter * f)
-  ));
+  ui.label(format!("{length} P {prefix}{} {unit}", labels.perimeter));
   if region.contour_only {
     ui.small("Без вычитания отверстий и учёта прорезей.");
   } else {
@@ -263,11 +264,8 @@ fn region_summary(
       "Отверстий {} · Прорезей {}",
       region.holes, region.slit_count
     ));
-    if region.slit_count > 0 {
-      ui.small(format!(
-        "Прорези в P · {prefix}{} {unit}",
-        number(region.slit_length * f)
-      ));
+    if let Some(length) = labels.slit_length {
+      ui.small(format!("Прорези в P · {prefix}{length} {unit}"));
     }
   }
   ui.small(match region.elevation {

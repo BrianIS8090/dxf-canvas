@@ -794,6 +794,14 @@ impl DxfCanvasApp {
       self.cancel_imports();
       return;
     }
+    if self.workspace.help_open
+      && !self.updates.open
+      && context
+        .input(|input| input.key_pressed(egui::Key::F1) || input.key_pressed(egui::Key::Escape))
+    {
+      self.workspace.help_open = false;
+      return;
+    }
     if self.checking.is_busy() || self.workspace_dialog_open() {
       return;
     }
@@ -815,7 +823,10 @@ impl DxfCanvasApp {
       if context.input(|input| input.key_pressed(egui::Key::F1)) {
         self.workspace.help_open = !self.workspace.help_open;
       }
-      if context.input(|input| input.key_pressed(egui::Key::Escape)) {
+      // К началу этого кадра egui уже убрал фокус поиска по Esc.
+      if !self.workspace.editing_search
+        && context.input(|input| input.key_pressed(egui::Key::Escape))
+      {
         self.finish_motion();
         self.measurements.cancel();
         self.interaction = None;
@@ -945,7 +956,8 @@ fn region_mode_controls(
       .on_hover_text(
         "Для отдельных элементов на большом плане. Вложенные отверстия не вычитаются.",
       );
-    ui.label("S — м² · P — м");
+    ui.small("S — площадь · P — длина")
+      .on_hover_text("Подпись в м² и м. Если единицы не заданы, результат в ед. DXF² и ед. DXF.");
     if contour_only != measurements.contour_only {
       measurements.set_region_mode(items, contour_only);
     }

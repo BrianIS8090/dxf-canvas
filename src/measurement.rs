@@ -357,6 +357,33 @@ pub enum DimensionKind {
   Region(std::sync::Arc<crate::region::RegionMeasurement>),
 }
 
+pub struct RegionLabels {
+  pub area: String,
+  pub perimeter: String,
+  pub slit_length: Option<String>,
+  pub unit: &'static str,
+}
+
+// Для карточки и подписи используем один перевод в метры и одинаковое округление.
+pub fn region_labels(
+  item: &DrawingItem,
+  region: &crate::region::RegionMeasurement,
+) -> RegionLabels {
+  let known = item.units.is_known();
+  let factor = if known {
+    item.units.factor() / 1000.0
+  } else {
+    1.0
+  };
+  let value = if known { metric_number } else { number };
+  RegionLabels {
+    area: value(region.area * factor * factor),
+    perimeter: value(region.perimeter * factor),
+    slit_length: (region.slit_count > 0).then(|| value(region.slit_length * factor)),
+    unit: if known { "м" } else { "ед. DXF" },
+  }
+}
+
 impl Dimension {
   pub fn linear(item: usize, start: Point, end: Point, label: Point) -> Self {
     Self {
@@ -394,42 +421,24 @@ impl Dimension {
 
   pub fn text(&self, item: &DrawingItem) -> String {
     if let DimensionKind::Region(region) = &self.kind {
-      let f = if item.units.is_known() {
-        item.units.factor() / 1000.0
-      } else {
-        1.0
-      };
-      let unit = if item.units.is_known() {
-        "м"
-      } else {
-        "ед. DXF"
-      };
-      let value = |v| {
-        if item.units.is_known() {
-          metric_number(v)
-        } else {
-          number(v)
-        }
-      };
+      let labels = region_labels(item, region);
       let mut text = format!(
         "{}S = {} {}²\nP = {} {}",
         if self.approximate { "≈ " } else { "" },
-        value(region.area * f * f),
-        unit,
-        value(region.perimeter * f),
-        unit
+        labels.area,
+        labels.unit,
+        labels.perimeter,
+        labels.unit
       );
       if region.contour_only {
         text.push_str("\nОтдельный контур · без вычитания отверстий");
       } else {
         text.push_str(&format!(" · отверстий: {}", region.holes));
       }
-      if region.slit_count > 0 {
+      if let Some(length) = labels.slit_length {
         text.push_str(&format!(
           "\nПрорези: {} · {} {} (включены в P)",
-          region.slit_count,
-          value(region.slit_length * f),
-          unit
+          region.slit_count, length, labels.unit
         ));
       }
       match region.elevation {
@@ -981,7 +990,7 @@ impl MeasurementState {
         if self.contour_only {
           "Щёлкните внутри элемента · Меньший замкнутый объект; иначе цепочка линий/дуг · Без вычитания отверстий"
         } else {
-          "Щёлкните внутри детали · S в м² без отверстий · P в м: границы и прорези · Для планов: «Отдельный контур»"
+          "Щёлкните внутри детали · S без отверстий · P включает границы и прорези · Для планов выберите «Отдельный контур»"
         }
       }
       (_, Tool::Select) => {
