@@ -179,6 +179,16 @@ impl Workspace {
         spaces,
       });
     }
+    // Не заменяем рабочий проект неполным набором при потере связи размера с вкладкой.
+    let stored: usize = files
+      .iter()
+      .flat_map(|file| &file.spaces)
+      .map(|tab| tab.measurements.len())
+      .sum();
+    let inactive: usize = app.inactive_dimensions.values().map(Vec::len).sum();
+    if stored != app.measurements.completed.len() + inactive {
+      return Err("Не удалось сопоставить все размеры с вкладками чертежей.".into());
+    }
     let options = app.diagnostics.options;
     let workspace = Self {
       files,

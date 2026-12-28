@@ -161,6 +161,12 @@ pub(super) fn write(
   if cancelled.load(Ordering::Relaxed) {
     return Err("Сохранение отменено.".into());
   }
+  for file in &document.workspace.files {
+    file
+      .source
+      .check_metadata(&file.path)
+      .map_err(|error| format!("{}\n{error}", file.path.display()))?;
+  }
   let saved = if exists {
     temporary.persist(path)
   } else {

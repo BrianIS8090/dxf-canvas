@@ -325,6 +325,11 @@ fn invalid_values_drawing_targets_and_foreign_formats_never_overwrite_anything()
   let target = dir.path().join("Вид.dxfcanvas");
   save(&app, &target).unwrap();
   let original = fs::read(&target).unwrap();
+  let inactive = app.inactive_dimensions.remove(&(0, 0)).unwrap();
+  app.inactive_dimensions.insert((0, 123), inactive);
+  assert!(save(&app, &target).is_err());
+  let inactive = app.inactive_dimensions.remove(&(0, 123)).unwrap();
+  app.inactive_dimensions.insert((0, 0), inactive);
   let dxf = &app.items[0].path;
   let before = fs::read(dxf).unwrap();
   assert!(save(&app, dxf).is_err());
@@ -494,6 +499,17 @@ fn closing_minimized_window_keeps_manual_copy_and_offers_opt_in_recovery_before_
   assert!(!skipped.project.has_worker());
   click(&mut skipped, &egui::Context::default(), "Пропустить");
   assert!(!skipped.project.modal() && skipped.items.is_empty());
+  let snapshot = fs::read(&session).unwrap();
+  let mut close_input = egui::RawInput::default();
+  close_input
+    .viewports
+    .get_mut(&egui::ViewportId::ROOT)
+    .unwrap()
+    .events
+    .push(egui::ViewportEvent::Close);
+  let _ = egui::Context::default().run_logic(&close_input, |ctx| skipped.project_close(ctx));
+  assert!(!skipped.project.has_worker());
+  assert_eq!(fs::read(&session).unwrap(), snapshot);
   let mut restored = empty(session.clone());
   restored.startup_paths(vec![]);
   let ctx = egui::Context::default();
@@ -598,4 +614,161 @@ fn escape_wins_over_a_complete_late_result_then_open_and_ctrl_s_work_normally() 
   let mut verified = focus_test_app();
   restore(&mut verified, &path).unwrap();
   assert_eq!(verified.zoom, 13.0);
+}
+
+#[test]
+fn finished_projection_and_level_survive_while_pending_elevation_remains_a_draft() {
+  use crate::geometry::ViewTransform;
+  let dir = tempfile::tempdir().unwrap();
+  let drawing = dir.path().join("Уровни.dxf");
+  fs::write(
+    &drawing,
+    concat!(
+      "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n",
+      "0\nSECTION\n2\nENTITIES\n",
+      "0\nCIRCLE\n8\nCUT\n10\n50\n20\n50\n30\n0\n40\n40\n",
+      "0\nCIRCLE\n8\nCUT\n10\n50\n20\n50\n30\n10\n40\n5\n",
+      "0\nENDSEC\n0\nEOF\n",
+    ),
+  )
+  .unwrap();
+  let mut app = empty(dir.path().join("Сеанс.dxfcanvas"));
+  app
+    .items
+    .push(crate::dxf_import::load_dxf(&drawing).unwrap());
+  app.measurements.set_tool(Tool::Region);
+  let view = ViewTransform::new(4.0, egui::pos2(100.0, 500.0));
+  let position = view.world_to_screen(Point::new(30.0, 50.0));
+  let choices = [RegionElevation::Level(0.0), RegionElevation::Projection];
+  for choice in choices {
+    app.measurement_click(view, position);
+    assert!(app.measurements.pending_elevation().is_some());
+    app.measurements.choose_elevation(&app.items, choice);
+    app.measurement_click(view, view.world_to_screen(Point::new(100.0, 100.0)));
+  }
+  app.measurement_click(view, position);
+  assert!(app.measurements.pending_elevation().is_some());
+  let path = dir.path().join("Расчёт.dxfcanvas");
+  save(&app, &path).unwrap();
+  assert!(app.measurements.pending_elevation().is_some());
+  restore(&mut app, &path).unwrap();
+  assert!(!app.measurements.has_draft());
+  assert_eq!(app.measurements.completed.len(), choices.len());
+  for (dimension, choice) in app.measurements.completed.iter().zip(choices) {
+    let DimensionKind::Region(result) = &dimension.kind else {
+      panic!("Ожидалась площадь");
+    };
+    assert_eq!(result.elevation, choice);
+    assert_eq!(
+      result.holes,
+      usize::from(choice == RegionElevation::Projection)
+    );
+    let expected = std::f64::consts::PI * (1600.0 - 25.0 * result.holes as f64);
+    assert!((result.area - expected).abs() < 1e-7);
+  }
+}
+
+#[cfg(all(windows, feature = "dwg"))]
+#[test]
+fn dwg_reopens_both_sheets_by_source_path_without_temporary_dxf() {
+  use std::{os::windows::process::CommandExt, process::Command};
+  let dir = tempfile::tempdir().unwrap();
+  let source = dir.path().join("Листы.dwg");
+  assert!(
+    Command::new(Path::new(env!("OUT_DIR")).join("dwg-converter.exe"))
+      .arg("--write-test-layouts-dwg")
+      .arg(&source)
+      .creation_flags(0x0800_0000)
+      .status()
+      .unwrap()
+      .success()
+  );
+  let before = fs::read(&source).unwrap();
+  let mut app = workspace(dir.path());
+  app
+    .items
+    .push(crate::dwg_import::load_drawing(&source, |_| {}).unwrap());
+  app.switch_space(2, 1).unwrap();
+  let first = Dimension::linear(
+    2,
+    Point::default(),
+    Point::new(20.0, 0.0),
+    Point::new(10.0, 30.0),
+  );
+  app.measurements.completed.push(first);
+  app.switch_space(2, 2).unwrap();
+  app.measurements.completed.push(Dimension::linear(
+    2,
+    Point::default(),
+    Point::new(35.0, 0.0),
+    Point::new(10.0, 40.0),
+  ));
+  let project = dir.path().join("Листы.dxfcanvas");
+  save(&app, &project).unwrap();
+  restore(&mut app, &project).unwrap();
+  assert_eq!(app.items[2].path, source);
+  assert_eq!(app.items[2].appearance.spaces.active, 2);
+  assert_eq!(app.dimensions_for_space(2, 2).next().unwrap().value(), 35.0);
+  app.switch_space(2, 1).unwrap();
+  assert_eq!(app.dimensions_for_space(2, 1).next().unwrap().value(), 20.0);
+  assert_eq!(fs::read(&source).unwrap(), before);
+}
+
+#[test]
+#[cfg(all(windows, feature = "dwg"))]
+#[ignore = "Нужна локальная папка искусственных примеров DXF_AUDIT_FIXTURES"]
+fn project_roundtrip_public_drawings_with_mixed_formats_and_large_coordinates() {
+  let fixtures = PathBuf::from(std::env::var_os("DXF_AUDIT_FIXTURES").unwrap());
+  let dir = tempfile::tempdir().unwrap();
+  let session = dir.path().join("сеанс.dxfcanvas");
+  let mut app = empty(session.clone());
+  for name in [
+    "01-plate.dwg",
+    "01-plate.dxf",
+    "02-inch.dxf",
+    "02-mm.dxf",
+    "03-levels.dxf",
+    "10-slits.dxf",
+    "11-sheet.dxf",
+    "12-paper.dxf",
+    "15-radius08.dxf",
+    "15-radius20.dxf",
+    "29-layer-lower.dxf",
+    "30-block-upper.dxf",
+    "31-large-coordinates.dxf",
+    "39-layer-case.dxf",
+  ] {
+    let copy = dir.path().join(name);
+    fs::copy(fixtures.join(name), &copy).unwrap();
+    let mut item = crate::dwg_import::load_drawing(&copy, |_| {}).unwrap();
+    crate::layout::place_new_item(&mut item, &app.items);
+    app.items.push(item);
+  }
+  app.items[2].rotation = Rotation::new(0.25);
+  app.items[3].scale = 0.5;
+  app.change_files(FileChange::Hide(8));
+  app.switch_space(7, 1).unwrap();
+  app.view_center = Point::new(1_000_000.123, 1_000_000.456);
+  app.zoom = 1000.0;
+  let path = dir.path().join("Смешанный набор.dxfcanvas");
+  save(&app, &path).unwrap();
+  let mut reopened = empty(session);
+  reopened.startup_paths(vec![path]);
+  wait_job(&mut reopened, &egui::Context::default());
+  assert!(reopened.errors.is_empty(), "{:?}", reopened.errors);
+  assert_eq!(reopened.items.len(), app.items.len());
+  assert_eq!(reopened.view_center, app.view_center);
+  for (before, after) in app.items.iter().zip(&reopened.items) {
+    assert_eq!(before.path, after.path);
+    assert_eq!(
+      before.appearance.spaces.active,
+      after.appearance.spaces.active
+    );
+    assert_eq!(before.units, after.units);
+    assert_eq!(before.rotation.radians(), after.rotation.radians());
+    assert_eq!(before.offset, after.offset);
+    assert_eq!(before.scale, after.scale);
+    assert_eq!(before.appearance.hidden, after.appearance.hidden);
+    assert_eq!(before.primitives.len(), after.primitives.len());
+  }
 }
