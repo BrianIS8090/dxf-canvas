@@ -31,6 +31,8 @@ pub struct CheckJob {
 struct CheckSource {
   path: std::path::PathBuf,
   name: String,
+  space_index: usize,
+  space_name: Option<String>,
   count: usize,
   unsupported: usize,
   unit_factor: f64,
@@ -43,9 +45,15 @@ struct CheckSource {
 
 impl CheckSource {
   fn capture(item: &DrawingItem, area: Option<Bounds>) -> Self {
+    let spaces = &item.appearance.spaces;
     Self {
       path: item.path.clone(),
       name: item.name.clone(),
+      space_index: spaces.active,
+      space_name: spaces
+        .items
+        .get(spaces.active)
+        .map(|space| space.name.clone()),
       count: item.primitives.len(),
       unsupported: item.unsupported_entities,
       unit_factor: item.units.factor(),
@@ -293,6 +301,36 @@ mod tests {
     let reports = finish(&mut job, &items);
     assert_eq!(reports[0].findings.len(), analyze(&items[0]).findings.len());
     assert_eq!(reports[0].elevation.checked, 0);
+  }
+
+  #[test]
+  fn a_late_report_cannot_cross_spaces_with_equal_counts_and_bounds() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("spaces.dxf");
+    std::fs::write(
+      &path,
+      concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n10\n0\n20\n0\n11\n100\n21\n100\n",
+        "0\nLINE\n67\n1\n410\nLayout1\n10\n0\n20\n100\n11\n100\n21\n0\n",
+        "0\nENDSEC\n0\nEOF\n",
+      ),
+    )
+    .unwrap();
+    let mut items = [crate::dxf_import::load_dxf(&path).unwrap()];
+    let model_bounds = items[0].bounds;
+    let mut job = CheckJob::default();
+    job.request();
+    assert!(job.poll(&egui::Context::default(), &items).is_none());
+    crate::cad_scene::select_space(&mut items[0], 1).unwrap();
+    assert_eq!(items[0].bounds, model_bounds);
+    assert_eq!(items[0].primitives.len(), 1);
+    let reports = finish(&mut job, &items);
+    assert!(matches!(
+      reports[0].findings[0].marker,
+      crate::diagnostics::Marker::Point(p) if p == crate::geometry::Point::new(0., 100.)
+    ));
   }
 
   #[test]

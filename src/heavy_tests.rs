@@ -7,15 +7,9 @@ use eframe::egui;
 fn draw_report(item: &crate::geometry::DrawingItem, report: &DiagnosticReport) -> usize {
   let context = egui::Context::default();
   let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
-  let scale = (900.0 / item.bounds.width()).min(600.0 / item.bounds.height()) as f32;
-  let center = item.bounds.center();
-  let view = ViewTransform {
-    scale,
-    origin: egui::pos2(
-      500.0 - center.x as f32 * scale,
-      350.0 + center.y as f32 * scale,
-    ),
-  };
+  let bounds = item.placed_bounds();
+  let scale = (900.0 / bounds.width()).min(600.0 / bounds.height()) as f32;
+  let view = ViewTransform::centered(scale, rect.center(), bounds.center());
   let mut output = context.run_ui(
     egui::RawInput {
       screen_rect: Some(rect),
@@ -374,15 +368,9 @@ fn heavy_reference_checks_performance() {
   }
   let context = egui::Context::default();
   let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 820.));
-  let center = item.bounds.center();
-  let scale = (980. / item.bounds.width()).min(750. / item.bounds.height()) as f32;
-  let view = ViewTransform {
-    scale,
-    origin: egui::pos2(
-      490. - center.x as f32 * scale,
-      410. + center.y as f32 * scale,
-    ),
-  };
+  let bounds = item.placed_bounds();
+  let scale = (980. / bounds.width()).min(750. / bounds.height()) as f32;
+  let view = ViewTransform::centered(scale, egui::pos2(490., 410.), bounds.center());
   // Повторяем замер 0.9.15 с подготовкой сеток на процессоре. Первые три кадра прогревают шрифты.
   for mode in ["чертёж", "подсветка", "панель", "вместе"] {
     let mut times = Vec::new();

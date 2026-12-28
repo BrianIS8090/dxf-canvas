@@ -42,7 +42,7 @@ fn number(value: f64) -> String {
   }
 }
 
-fn coordinates(p: Point, units: LengthUnit) -> String {
+pub(super) fn coordinates(p: Point, units: LengthUnit) -> String {
   format!(
     "X {}   Y {}",
     number(p.x * units.factor()),
@@ -54,7 +54,7 @@ fn with_origin(item: &DrawingItem, bounds: Bounds) -> Bounds {
   let mut frame = item.world_bounds(bounds);
   let zero = item.world_point(Point::default());
   frame.include(zero);
-  let radius = item.scale / item.units.factor();
+  let radius = item.scale;
   frame.include_bounds(crate::spatial::neighborhood(zero, radius));
   frame
 }
@@ -216,13 +216,24 @@ impl OriginCheck {
     let palette = Palette::get(painter.ctx());
     let x_color = palette.drawing_color(Color32::from_rgb(207, 68, 64));
     let y_color = palette.success;
-    let angle = item.rotation.radians() as f32;
-    let (s, c) = angle.sin_cos();
-    for (direction, color, label) in [
-      (egui::vec2(c, -s), x_color, "X"),
-      (egui::vec2(-s, -c), y_color, "Y"),
+    // Проецируем центр окна на оси в исходных координатах. Ноль может быть далеко за экраном.
+    let local = item.local_point(view.screen_to_world(clip.center()));
+    let (s, c) = item.rotation.radians().sin_cos();
+    for (axis, direction, color, label) in [
+      (
+        Point::new(local.x, 0.0),
+        egui::vec2(c as f32, -s as f32),
+        x_color,
+        "X",
+      ),
+      (
+        Point::new(0.0, local.y),
+        egui::vec2(-s as f32, -c as f32),
+        y_color,
+        "Y",
+      ),
     ] {
-      let center = zero + direction * (clip.center() - zero).dot(direction);
+      let center = screen(axis);
       let extent = direction * clip.size().length();
       if center.is_finite() && center.distance(clip.center()) < clip.size().length() {
         painter.line_segment(
@@ -248,18 +259,22 @@ impl OriginCheck {
         .and_then(|id| item.appearance.elevations.get(id))
       && item.appearance.visible(&object.style)
     {
-      let center = screen(object.bounds.center());
-      if center.is_finite() {
-        painter.line_segment([zero, center], Stroke::new(1.2, palette.accent));
-        painter.circle_stroke(center, 5.0, Stroke::new(2.0, palette.accent));
-        let corners = object.bounds.corners().map(screen);
-        for i in 0..4 {
-          let a = corners[i];
-          let b = corners[(i + 1) % 4];
-          if a.is_finite() && b.is_finite() && a != b {
-            painter.line_segment([a, b], Stroke::new(2.0, palette.accent));
-          }
-        }
+      let project = |p| view.world_to_screen_f64(item.world_point(p));
+      let center = project(object.bounds.center());
+      if center.to_pos2().is_finite() {
+        crate::line_batch::paint_segment(
+          painter,
+          [project(Point::default()), center],
+          Stroke::new(1.2, palette.accent),
+        );
+        painter.circle_stroke(center.to_pos2(), 5.0, Stroke::new(2.0, palette.accent));
+        crate::line_batch::paint_path(
+          painter,
+          &object.bounds.corners(),
+          true,
+          &project,
+          Stroke::new(2.0, palette.accent),
+        );
       }
     }
     if clip.contains(zero) {

@@ -10,6 +10,10 @@ impl Point {
   pub const fn new(x: f64, y: f64) -> Self {
     Self { x, y }
   }
+
+  pub fn to_pos2(self) -> egui::Pos2 {
+    egui::pos2(self.x as f32, self.y as f32)
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -212,71 +216,89 @@ pub struct DrawingItem {
   pub name: String,
   pub primitives: Vec<Primitive>,
   pub bounds: Bounds,
+  /// Перенос на общем холсте в миллиметрах.
   pub offset: Point,
+  /// Ручной коэффициент изображения. Масштаб 100% соответствует единице.
   pub scale: f64,
   pub rotation: Rotation,
   pub unsupported_entities: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LengthUnit {
-  millimeters: Option<f64>,
-}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LengthUnit(i16);
 
 impl LengthUnit {
+  // Индекс равен коду $INSUNITS. Неизвестные единицы показываем один к одному.
+  const FACTORS: [f64; 25] = [
+    1.0,
+    25.4,
+    304.8,
+    1_609_344.0,
+    1.0,
+    10.0,
+    1000.0,
+    1_000_000.0,
+    0.0000254,
+    0.0254,
+    914.4,
+    1.0e-7,
+    1.0e-6,
+    0.001,
+    100.0,
+    10_000.0,
+    100_000.0,
+    1.0e12,
+    1.495978707e14,
+    9.4607304725808e18,
+    3.085677581491367e19,
+    1_200_000.0 / 3937.0,
+    100_000.0 / 3937.0,
+    3_600_000.0 / 3937.0,
+    6_336_000_000.0 / 3937.0,
+  ];
+
   pub fn from_dxf_code(code: i16) -> Self {
-    let factors = [
-      0.0,
-      25.4,
-      304.8,
-      1_609_344.0,
-      1.0,
-      10.0,
-      1000.0,
-      1_000_000.0,
-      0.0000254,
-      0.0254,
-      914.4,
-      1.0e-7,
-      1.0e-6,
-      0.001,
-      100.0,
-      10_000.0,
-      100_000.0,
-      1.0e12,
-      1.495978707e14,
-      9.4607304725808e18,
-      3.085677581491367e19,
-      1_200_000.0 / 3937.0,
-      100_000.0 / 3937.0,
-      3_600_000.0 / 3937.0,
-      6_336_000_000.0 / 3937.0,
-    ];
-    Self {
-      millimeters: factors
-        .get(code as usize)
-        .copied()
-        .filter(|factor| *factor > 0.0),
+    if (code as usize) < Self::FACTORS.len() {
+      Self(code)
+    } else {
+      Self::default()
     }
+  }
+
+  pub fn dxf_code(self) -> i16 {
+    self.0
   }
 
   pub fn factor(self) -> f64 {
-    self.millimeters.unwrap_or(1.0)
+    Self::FACTORS[self.0 as usize]
   }
 
   pub fn is_known(self) -> bool {
-    self.millimeters.is_some()
+    self.dxf_code() != 0
   }
+
   pub fn label(self) -> &'static str {
-    if self.millimeters.is_some() {
-      "мм"
-    } else {
-      "ед. DXF"
-    }
+    if self.is_known() { "мм" } else { "ед. DXF" }
   }
 }
 
 impl DrawingItem {
+  /// Миллиметры холста на локальную единицу с учётом ручного увеличения.
+  /// Для измерений исходной детали нужен только коэффициент её единиц.
+  pub fn world_scale(&self) -> f64 {
+    self.units.factor() * self.scale
+  }
+
+  pub fn set_units_keeping_center(&mut self, units: LengthUnit) {
+    let center = self.bounds.center();
+    let world = self.world_point(center);
+    self.units = units;
+    self.offset = Point::new(
+      world.x - center.x * units.factor(),
+      world.y - center.y * units.factor(),
+    );
+  }
+
   pub fn scaled_bounds(&self) -> Bounds {
     // Габарит учитывает поворот, но не перенос: используется при автоматической раскладке.
     Bounds::from_points(
@@ -298,24 +320,35 @@ impl DrawingItem {
   }
 
   fn transformed_point(&self, point: Point) -> Point {
+    let factor = self.units.factor();
+    if self.scale == 1.0 && self.rotation.radians() == 0.0 {
+      return Point::new(point.x * factor, point.y * factor);
+    }
     let center = self.bounds.center();
+    let scale = self.world_scale();
     // Синус и косинус сохраняются при изменении угла, а не вычисляются для каждой вершины.
     let rotated = self.rotation.apply(Point::new(
-      (point.x - center.x) * self.scale,
-      (point.y - center.y) * self.scale,
+      (point.x - center.x) * scale,
+      (point.y - center.y) * scale,
     ));
-    Point::new(center.x + rotated.x, center.y + rotated.y)
+    Point::new(center.x * factor + rotated.x, center.y * factor + rotated.y)
   }
 
   pub fn local_point(&self, world: Point) -> Point {
+    let factor = self.units.factor();
+    let x = world.x - self.offset.x;
+    let y = world.y - self.offset.y;
+    if self.scale == 1.0 && self.rotation.radians() == 0.0 {
+      return Point::new(x / factor, y / factor);
+    }
     let center = self.bounds.center();
-    let unrotated = self.rotation.inverse(Point::new(
-      world.x - self.offset.x - center.x,
-      world.y - self.offset.y - center.y,
-    ));
+    let scale = self.world_scale();
+    let unrotated = self
+      .rotation
+      .inverse(Point::new(x - center.x * factor, y - center.y * factor));
     Point::new(
-      center.x + unrotated.x / self.scale,
-      center.y + unrotated.y / self.scale,
+      center.x + unrotated.x / scale,
+      center.y + unrotated.y / scale,
     )
   }
 
@@ -334,21 +367,47 @@ impl DrawingItem {
 #[derive(Clone, Copy, Debug)]
 pub struct ViewTransform {
   pub scale: f32,
+  /// Положение центра вида на экране.
   pub origin: egui::Pos2,
+  /// Мировая точка в центре вида остаётся в двойной точности.
+  pub center: Point,
 }
 
 impl ViewTransform {
+  pub fn new(scale: f32, origin: egui::Pos2) -> Self {
+    Self {
+      scale,
+      origin,
+      center: Point::default(),
+    }
+  }
+
+  pub fn centered(scale: f32, origin: egui::Pos2, center: Point) -> Self {
+    Self {
+      center,
+      ..Self::new(scale, origin)
+    }
+  }
+
+  pub fn local_scale(self, item: &DrawingItem) -> f64 {
+    self.scale as f64 * item.world_scale()
+  }
+
   pub fn world_to_screen(self, point: Point) -> egui::Pos2 {
-    egui::pos2(
-      self.origin.x + point.x as f32 * self.scale,
-      self.origin.y - point.y as f32 * self.scale,
+    self.world_to_screen_f64(point).to_pos2()
+  }
+
+  pub fn world_to_screen_f64(self, point: Point) -> Point {
+    Point::new(
+      self.origin.x as f64 + (point.x - self.center.x) * self.scale as f64,
+      self.origin.y as f64 - (point.y - self.center.y) * self.scale as f64,
     )
   }
 
   pub fn screen_to_world(self, point: egui::Pos2) -> Point {
     Point::new(
-      ((point.x - self.origin.x) / self.scale) as f64,
-      ((self.origin.y - point.y) / self.scale) as f64,
+      self.center.x + (point.x as f64 - self.origin.x as f64) / self.scale as f64,
+      self.center.y + (self.origin.y as f64 - point.y as f64) / self.scale as f64,
     )
   }
 }

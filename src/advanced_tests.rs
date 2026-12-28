@@ -66,10 +66,7 @@ fn rotated_scaled_detail_keeps_snaps_diameter_area_perimeter_and_diagnostics() {
   item.scale = 2.7;
   item.offset = Point::new(1000.0, -800.0);
   item.rotation = crate::geometry::Rotation::new(73.0_f64.to_radians());
-  let view = ViewTransform {
-    scale: 3.0,
-    origin: eframe::egui::pos2(-2500.0, -1500.0),
-  };
+  let view = ViewTransform::new(3.0, eframe::egui::pos2(-2500.0, -1500.0));
   let endpoint = view.world_to_screen(item.world_point(Point::new(0.0, 0.0)));
   let snap =
     crate::measurement::snap_point(std::slice::from_ref(&item), view, endpoint, None).unwrap();
@@ -186,10 +183,7 @@ fn contour_tool_preserves_small_metric_values_and_unknown_units() {
     let mut item = imported(d);
     item.offset = Point::new(1000.0, 500.0);
     item.scale = 5.0;
-    let view = ViewTransform {
-      scale: 10.0,
-      origin: eframe::egui::Pos2::ZERO,
-    };
+    let view = ViewTransform::new(10.0, eframe::egui::Pos2::ZERO);
     let screen = |p| view.world_to_screen(item.world_point(p));
     let mut state = MeasurementState::default();
     state.set_tool(Tool::Region);
@@ -326,10 +320,7 @@ fn relief_slit_preview_and_placed_label_use_source_units_not_visual_scale() {
   let mut item = imported(d);
   item.scale = 3.0;
   item.offset = Point::new(10.0, 20.0);
-  let view = ViewTransform {
-    scale: 100.0,
-    origin: eframe::egui::pos2(0.0, 500.0),
-  };
+  let view = ViewTransform::new(100.0, eframe::egui::pos2(0.0, 500.0));
   let screen = |p| view.world_to_screen(item.world_point(p));
   let mut state = MeasurementState::default();
   state.set_tool(Tool::Region);
@@ -462,10 +453,7 @@ fn area_tool_places_a_dimension_converts_square_units_and_undoes_it() {
   d.header.default_drawing_units = Units::Inches;
   rectangle(&mut d, 0.0, 0.0, 2.0, 1.0);
   let item = imported(d);
-  let view = ViewTransform {
-    scale: 100.0,
-    origin: eframe::egui::pos2(0.0, 500.0),
-  };
+  let view = ViewTransform::new(100.0, eframe::egui::pos2(0.0, 500.0));
   let screen = |p| view.world_to_screen(item.world_point(p));
   let mut state = MeasurementState::default();
   state.set_tool(Tool::Region);
@@ -501,10 +489,7 @@ fn angular_tool_uses_three_snapped_points_then_places_the_smaller_angle() {
   let mut item = imported(d);
   item.scale = 3.0;
   item.offset = Point::new(800.0, 1200.0);
-  let view = ViewTransform {
-    scale: 2.0,
-    origin: eframe::egui::pos2(0.0, 800.0),
-  };
+  let view = ViewTransform::new(2.0, eframe::egui::pos2(0.0, 800.0));
   let screen = |p| view.world_to_screen(item.world_point(p));
   let mut state = MeasurementState::default();
   state.set_tool(Tool::Angle);
@@ -696,10 +681,7 @@ fn diagnostics_filter_hides_other_categories_on_the_canvas() {
       ui.painter(),
       &item,
       &report,
-      ViewTransform {
-        scale: 1.0,
-        origin: eframe::egui::pos2(0.0, 100.0),
-      },
+      ViewTransform::new(1.0, eframe::egui::pos2(0.0, 100.0)),
       Some(IssueKind::PartialOverlap),
     );
   });

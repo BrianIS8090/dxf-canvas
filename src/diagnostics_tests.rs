@@ -579,7 +579,11 @@ fn focus_neighborhood_uses_declared_units() {
   let bounds = Marker::Point(Point::new(0.0, 0.0))
     .focus_bounds(&item)
     .unwrap();
-  assert!((bounds.width() * 25.4 - 2.0).abs() < 1.0e-10);
+  assert!((bounds.width() - 2.0).abs() < 1.0e-10);
+  assert!((bounds.height() - 2.0).abs() < 1.0e-10);
+  assert!((bounds.min.x + 1.0).abs() < 1.0e-10);
+  assert!((bounds.max.y - 1.0).abs() < 1.0e-10);
+  assert!((item.local_point(bounds.max).x - 1.0 / 25.4).abs() < 1.0e-10);
   item.units = Default::default();
   assert_eq!(
     Marker::Point(Point::default())

@@ -19,8 +19,8 @@ pub enum ImportError {
   Supplemental(#[from] std::io::Error),
   #[error("не удалось прочитать DXF: {0}")]
   Read(#[from] dxf::DxfError),
-  #[error("в файле нет поддерживаемой двумерной геометрии")]
-  NoGeometry,
+  #[error("В файле нет поддерживаемой двумерной геометрии. {0}")]
+  NoGeometry(String),
   #[error("не удалось определить имя файла")]
   MissingFileName,
 }
@@ -162,30 +162,55 @@ pub fn load_dxf(path: &Path) -> Result<DrawingItem, ImportError> {
   let drawing = Drawing::load_with_encoding(&mut bytes.as_slice(), encoding)?;
   let raw = crate::raw_dxf::RawDxf::from_bytes(&bytes, encoding);
   drop(bytes);
-  let (primitives, appearance, unsupported_entities) = crate::dxf_scene::extract(&drawing, &raw);
-  let mut bounds = Bounds::empty();
-  for primitive in &primitives {
-    if let Some(primitive_bounds) = primitive.bounds() {
-      bounds.include_bounds(primitive_bounds);
+  let mut scenes = crate::dxf_scene::extract_spaces(&drawing, &raw);
+  let active = scenes.iter().position(|(_, scene)| scene.bounds.is_valid());
+  for (index, (name, scene)) in scenes.iter_mut().enumerate() {
+    let warnings = &mut scene.appearance.warnings;
+    if !scene.bounds.is_valid() {
+      warnings.insert(
+        0,
+        if index == 0 {
+          "Модель не содержит доступной для показа геометрии.".into()
+        } else {
+          format!("На листе «{name}» нет доступной для показа геометрии.")
+        },
+      );
+    } else {
+      scene.bounds = padded_degenerate_bounds(scene.bounds);
+    }
+    if index != 0 && scene.unsupported_entities > 0 {
+      warnings.insert(
+        0,
+        format!(
+          "Лист «{name}» показан не полностью. Не отображено объектов оформления: {}.",
+          scene.unsupported_entities
+        ),
+      );
+    }
+    if index != 0 && active == Some(index) {
+      warnings.insert(
+        0,
+        format!(
+          "В модели нет доступной геометрии. Открыт лист «{name}». Измерения относятся к листу."
+        ),
+      );
     }
   }
-  for text in &appearance.texts {
-    bounds.include_bounds(text.bounds);
-  }
-  for fill in &appearance.fills {
-    bounds.include_bounds(fill.bounds);
-  }
-  for mask in &appearance.masks {
-    bounds.include_bounds(mask.bounds);
-  }
-  for hatch in &appearance.pattern_hatches {
-    bounds.include_bounds(hatch.overview.bounds);
-  }
-
-  if !bounds.is_valid() {
-    return Err(ImportError::NoGeometry);
-  }
-  bounds = padded_degenerate_bounds(bounds);
+  let active = active.ok_or_else(|| {
+    let details = scenes
+      .iter()
+      .flat_map(|(_, scene)| scene.appearance.warnings.iter())
+      .map(String::as_str)
+      .collect::<Vec<_>>()
+      .join(" ");
+    ImportError::NoGeometry(details)
+  })?;
+  let crate::cad_scene::SpaceContent {
+    primitives,
+    appearance,
+    bounds,
+    unsupported_entities,
+  } = crate::cad_scene::DrawingSpaces::load(scenes, active);
 
   let name = path
     .file_stem()
@@ -495,7 +520,11 @@ pub(crate) fn append_entity(
       transform.apply(point(model_point.location.x, model_point.location.y)),
     )),
     EntityType::Insert(insert) if depth < MAX_RECURSION_DEPTH => {
-      if let Some(block) = drawing.blocks().find(|block| block.name == insert.name) {
+      let key = crate::raw_dxf::name_key(&insert.name);
+      if let Some(block) = drawing
+        .blocks()
+        .find(|block| crate::raw_dxf::name_key(&block.name) == key)
+      {
         let rows = insert.row_count.max(1) as usize;
         let columns = insert.column_count.max(1) as usize;
         for row in 0..rows {
@@ -889,6 +918,397 @@ mod tests {
 
   use super::*;
 
+  const SQUARE: &str = concat!(
+    "0\nLWPOLYLINE\n90\n4\n70\n1\n",
+    "10\n0\n20\n0\n10\n100\n20\n0\n10\n100\n20\n100\n10\n0\n20\n100\n",
+  );
+  const HOLE: &str = "10\n50\n20\n50\n40\n10\n";
+
+  fn sample(definitions: &str, entities: &str, objects: &str) -> Result<DrawingItem, ImportError> {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("контроль.dxf");
+    std::fs::write(
+      &path,
+      format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n{definitions}0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n{objects}0\nEOF\n"
+      ),
+    )
+    .unwrap();
+    load_dxf(&path)
+  }
+
+  fn check_square(item: &DrawingItem, radius: f64) {
+    assert!(item.units.is_known());
+    assert_eq!(item.units.factor(), 1.0);
+    let region = crate::region::measure_region(item, Point::new(15.0, 25.0)).unwrap();
+    assert_eq!(region.holes, usize::from(radius > 0.0));
+    let pi = std::f64::consts::PI;
+    assert!((region.area - (10_000.0 - radius * radius * pi)).abs() < 1e-6);
+    assert!((region.perimeter - (400.0 + 2.0 * radius * pi)).abs() < 1e-6);
+  }
+
+  #[test]
+  #[ignore = "Нужна локальная папка примеров DXF_AUDIT_FIXTURES"]
+  fn audit_model_and_layer_pairs() {
+    let base = PathBuf::from(std::env::var_os("DXF_AUDIT_FIXTURES").unwrap());
+    let load = |file: &str| load_dxf(&base.join(file)).unwrap();
+    for (name, radius) in [
+      ("11-sheet.dxf", 5.0),
+      ("12-paper.dxf", 0.0),
+      ("35-hole-control.dxf", 10.0),
+      ("36-solid-control.dxf", 0.0),
+      ("39-layer-case.dxf", 0.0),
+      ("39-layer-hidden.dxf", 0.0),
+    ] {
+      let item = load(name);
+      assert_eq!(item.appearance.spaces.active, 0, "{name}");
+      assert_eq!(item.appearance.spaces.items[1].name, "Layout1");
+      check_square(&item, radius);
+    }
+    for (prefix, visible) in [("29-layer", 1), ("30-block", 2)] {
+      for case in ["upper", "lower"] {
+        let item = load(&format!("{prefix}-{case}.dxf"));
+        assert_eq!(item.unsupported_entities, 0);
+        assert_eq!(item.primitives.len(), 2);
+        assert_eq!(
+          (0..2)
+            .filter(|i| item.appearance.primitive_visible(*i))
+            .count(),
+          visible
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn model_measurements_ignore_paper_circles_and_viewports() {
+    check_square(&sample("", SQUARE, "").unwrap(), 0.0);
+    let hole = format!("{SQUARE}0\nCIRCLE\n{HOLE}");
+    check_square(&sample("", &hole, "").unwrap(), 10.0);
+    let viewport = format!("{hole}0\nVIEWPORT\n67\n1\n410\nПлан\n");
+    check_square(&sample("", &viewport, "").unwrap(), 10.0);
+    for paper in ["67\n1\n", "410\nПлан\n", "67\n1\n410\nПлан\n"] {
+      let source = format!("{SQUARE}0\nCIRCLE\n{paper}{HOLE}");
+      check_square(&sample("", &source, "").unwrap(), 0.0);
+    }
+  }
+
+  #[test]
+  fn model_names_resolve_hidden_layer_and_nested_block_ignoring_case() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\nCUT\n70\n0\n62\n-3\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n",
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPLATE\n70\n0\n10\n0\n20\n0\n",
+      "0\nCIRCLE\n8\ncut\n10\n50\n20\n50\n40\n10\n0\nENDBLK\n",
+      "0\nBLOCK\n2\nСборка\n70\n0\n10\n0\n20\n0\n0\nINSERT\n2\nplate\n0\nENDBLK\n0\nENDSEC\n",
+    );
+    for entity in [
+      format!("0\nCIRCLE\n8\ncut\n{HOLE}"),
+      "0\nINSERT\n2\nсБОРКА\n".into(),
+    ] {
+      let mut item = sample(definitions, &format!("{SQUARE}{entity}"), "").unwrap();
+      assert_eq!(item.unsupported_entities, 0);
+      assert_eq!(item.primitives.len(), 2);
+      let layer = item.appearance.styles[1].layer;
+      assert_eq!(item.appearance.layers[layer].name, "CUT");
+      assert_eq!(
+        item
+          .appearance
+          .layers
+          .iter()
+          .filter(|l| l.name.eq_ignore_ascii_case("CUT"))
+          .count(),
+        1
+      );
+      assert!(!item.appearance.primitive_visible(1));
+      check_square(&item, 0.0);
+      item.appearance.layers[layer].visible = true;
+      check_square(&item, 10.0);
+    }
+  }
+
+  #[test]
+  fn model_counts_only_missing_geometry_of_inserted_blocks() {
+    let definitions = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nDetail\n70\n0\n10\n0\n20\n0\n0\nMULTILEADER\n0\nENDBLK\n0\nENDSEC\n";
+    check_square(&sample(definitions, SQUARE, "").unwrap(), 0.0);
+    let copies = format!("{SQUARE}0\nINSERT\n2\nDetail\n0\nINSERT\n2\nDetail\n");
+    let item = sample(definitions, &copies, "").unwrap();
+    assert_eq!(item.unsupported_entities, 2);
+    assert!(crate::region::measure_region(&item, Point::new(10.0, 10.0)).is_err());
+    let item = sample("", &format!("{SQUARE}0\nMULTILEADER\n410\nModel\n"), "").unwrap();
+    assert_eq!(item.unsupported_entities, 1);
+    assert!(crate::region::measure_region(&item, Point::new(10.0, 10.0)).is_err());
+    let mixed = format!(
+      "{SQUARE}0\nRAY\n10\n0\n20\n0\n11\n1\n21\n0\n0\nVIEWPORT\n410\nModel\n0\nVIEWPORT\n410\nЛист\n0\nMULTILEADER\n410\nЛист\n"
+    );
+    let item = sample("", &mixed, "").unwrap();
+    assert_eq!(item.unsupported_entities, 2);
+    assert_eq!(item.appearance.spaces.items[1].unsupported_entities, 2);
+    assert!(item.appearance.warnings.iter().any(|w| w.contains("RAY")));
+    assert!(
+      !item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("MULTILEADER"))
+    );
+    assert!(crate::region::measure_region(&item, Point::new(10.0, 10.0)).is_err());
+  }
+
+  const FILL: &str = concat!(
+    "70\n1\n91\n1\n92\n2\n72\n0\n73\n1\n93\n4\n",
+    "10\n0\n20\n0\n10\n10\n20\n0\n10\n10\n20\n5\n10\n0\n20\n5\n",
+    "97\n0\n75\n0\n76\n1\n98\n0\n",
+  );
+
+  #[test]
+  fn localized_model_owner_keeps_geometry_and_unknown_entities_without_layout_objects() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n1\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nENDTAB\n0\nENDSEC\n",
+    );
+    let square = SQUARE.replace("90\n4\n", "330\nA\n90\n4\n");
+    for title in ["Модель", "Model", "Modell"] {
+      let model = format!("330\nA\n67\n0\n410\n{title}\n");
+      let entities = format!("{square}0\nCIRCLE\n{model}{HOLE}0\nMULTILEADER\n{model}");
+      let item = sample(definitions, &entities, "").unwrap();
+      assert_eq!(item.primitives.len(), 2, "{title}");
+      assert_eq!(item.unsupported_entities, 1);
+      assert_eq!(item.appearance.spaces.items.len(), 1);
+      assert!(
+        item
+          .appearance
+          .warnings
+          .iter()
+          .any(|w| w.contains("MULTILEADER"))
+      );
+      assert!(crate::region::measure_region(&item, Point::new(15.0, 25.0)).is_err());
+      let entities = format!("{square}0\nCIRCLE\n{model}{HOLE}");
+      check_square(&sample(definitions, &entities, "").unwrap(), 10.0);
+    }
+  }
+
+  #[test]
+  fn localized_model_owner_does_not_mask_a_real_sheet_or_redirect_a_nested_block() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n3\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\nB\n2\n*Paper_Space\n",
+      "0\nBLOCK_RECORD\n5\nC\n2\nPART\n0\nENDTAB\n0\nENDSEC\n",
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPART\n330\nC\n70\n0\n10\n0\n20\n0\n",
+      "0\nCIRCLE\n330\nC\n67\n0\n410\nМодель\n10\n50\n20\n50\n40\n10\n0\nENDBLK\n0\nENDSEC\n",
+    );
+    let entities = format!(
+      "{SQUARE}0\nINSERT\n330\nA\n67\n0\n410\nМодель\n2\npart\n0\nINSERT\n330\nB\n67\n1\n410\nФасад\n2\nPART\n10\n100\n0\nVIEWPORT\n330\nB\n"
+    );
+    let mut item = sample(definitions, &entities, "").unwrap();
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    assert_eq!(item.appearance.spaces.items[1].name, "Фасад");
+    assert!(item.appearance.warnings.is_empty());
+    check_square(&item, 10.0);
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.primitives.len(), 1);
+    assert_eq!(item.bounds.center().x, 150.0);
+    assert_eq!(item.unsupported_entities, 1);
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("VIEWPORT"))
+    );
+  }
+
+  #[test]
+  fn localized_model_owner_uses_the_container_when_space_objects_are_in_blocks() {
+    let definitions = format!(
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*Model_Space\n330\nA\n70\n0\n10\n0\n20\n0\n{SQUARE}0\nCIRCLE\n330\nA\n67\n0\n410\nМодель\n{HOLE}0\nENDBLK\n0\nBLOCK\n2\n*Paper_Space0\n330\nB\n70\n0\n10\n0\n20\n0\n0\nMULTILEADER\n330\nB\n67\n1\n410\nВид\n0\nENDBLK\n0\nENDSEC\n"
+    );
+    let item = sample(&definitions, "", "").unwrap();
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    assert_eq!(item.appearance.spaces.items[1].name, "Вид");
+    assert_eq!(item.appearance.spaces.items[1].unsupported_entities, 1);
+    assert!(item.appearance.warnings.is_empty());
+    check_square(&item, 10.0);
+  }
+
+  #[test]
+  fn localized_model_owner_warns_when_group_410_names_an_existing_sheet() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n2\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\nB\n2\n*Paper_Space\n",
+      "0\nENDTAB\n0\nENDSEC\n",
+    );
+    let entities = format!(
+      "{SQUARE}0\nCIRCLE\n330\nA\n67\n0\n410\nФасад\n{HOLE}0\nMULTILEADER\n330\nA\n67\n0\n410\nФасад\n0\nLINE\n330\nB\n67\n1\n410\nФасад\n10\n1\n20\n1\n11\n2\n21\n2\n"
+    );
+    let mut item = sample(definitions, &entities, "").unwrap();
+    assert_eq!(item.primitives.len(), 2);
+    assert_eq!(item.unsupported_entities, 1);
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("MULTILEADER"))
+    );
+    assert!(item.appearance.warnings.iter().any(|w| w.contains("410")));
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.primitives.len(), 1);
+    assert_eq!(item.unsupported_entities, 0);
+    assert!(item.appearance.warnings.is_empty());
+  }
+
+  #[test]
+  fn shared_owner_reuses_the_layout_name_even_if_the_first_record_has_no_title() {
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n1\n",
+      "0\nBLOCK_RECORD\n5\nAB\n2\n*Paper_Space\n0\nENDTAB\n0\nENDSEC\n",
+    );
+    let fill = FILL.replace("97\n0\n", "97\n1\n330\nAB\n");
+    let entities = format!(
+      "{SQUARE}0\nVIEWPORT\n330\nAB\n0\nCIRCLE\n330\nAB\n410\nСхема\n{HOLE}0\nHATCH\n{fill}"
+    );
+    let mut item = sample(definitions, &entities, "").unwrap();
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    assert_eq!(item.appearance.spaces.items[1].name, "Схема");
+    assert_eq!(item.appearance.fills.len(), 1);
+    check_square(&item, 0.0);
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.unsupported_entities, 1);
+    assert_eq!(item.primitives.len(), 1);
+    assert!(item.appearance.fills.is_empty());
+  }
+
+  #[test]
+  fn two_layouts_use_owners_tab_order_and_per_space_warnings_and_layers() {
+    use crate::cad_scene::select_space;
+    let definitions = concat!(
+      "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n70\n3\n",
+      "0\nBLOCK_RECORD\n5\nA\n2\n*Model_Space\n340\nD\n",
+      "0\nBLOCK_RECORD\n5\nB\n2\n*Paper_Space\n340\nE\n",
+      "0\nBLOCK_RECORD\n5\nC\n2\n*Paper_Space0\n340\nF\n0\nENDTAB\n0\nENDSEC\n",
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*Paper_Space0\n330\nC\n70\n0\n10\n0\n20\n0\n",
+      "0\nMTEXT\n5\nA1\n40\n2.5\n41\n15\n1\nВид сверху\n0\nENDBLK\n0\nENDSEC\n",
+    );
+    let objects = concat!(
+      "0\nSECTION\n2\nOBJECTS\n0\nLAYOUT\n5\nD\n330\n3\n100\nAcDbLayout\n1\nModel\n71\n0\n330\nA\n",
+      "0\nLAYOUT\n5\nF\n330\n3\n100\nAcDbPlotSettings\n1\nPlotter\n100\nAcDbLayout\n1\nВерх\n71\n2\n330\nC\n",
+      "0\nLAYOUT\n5\nE\n330\n3\n100\nAcDbLayout\n1\nФасад\n71\n1\n330\nB\n0\nENDSEC\n",
+    );
+    let entities = format!(
+      "{SQUARE}0\nCIRCLE\n5\nB1\n102\n{{ACAD_REACTORS\n330\nA\n102\n}}\n330\nB\n{HOLE}0\nVIEWPORT\n330\nB\n0\nHATCH\n330\nC\n{FILL}0\nMTEXT\n410\nверх\n40\n4\n41\n25\n1\nУзел\n"
+    );
+    let mut item = sample(definitions, &entities, objects).unwrap();
+    assert!(!item.path.exists());
+    let tabs = &item.appearance.spaces.items;
+    assert_eq!(
+      tabs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+      ["Модель", "Фасад", "Верх"]
+    );
+    assert!(tabs.iter().all(|s| s.available));
+    assert!(tabs[0].is_model && !tabs[1].is_model && !tabs[2].is_model);
+    assert_eq!(tabs[1].unsupported_entities, 1);
+    assert!(tabs[1].warnings.iter().any(|w| w.contains("VIEWPORT")));
+    assert_eq!(tabs[2].unsupported_entities, 0);
+    assert!(item.appearance.warnings.is_empty());
+    assert!(item.appearance.texts.is_empty() && item.appearance.fills.is_empty());
+    check_square(&item, 0.0);
+    let layer = item.appearance.styles[0].layer;
+    item.appearance.layers[layer].visible = false;
+    item.scale = 2.0;
+    item.offset = Point::new(-5.0, 80.0);
+    item.rotation = crate::geometry::Rotation::new(1.0);
+    select_space(&mut item, 1).unwrap();
+    assert_eq!(item.unsupported_entities, 1);
+    assert_eq!(item.primitives.len(), 1);
+    assert!(item.appearance.primitive_visible(0));
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("не полностью"))
+    );
+    assert!(crate::region::measure_region(&item, Point::new(50.0, 50.0)).is_err());
+    select_space(&mut item, 2).unwrap();
+    assert_eq!(item.unsupported_entities, 0);
+    assert!(item.primitives.is_empty());
+    assert_eq!(item.appearance.fills.len(), 1);
+    assert_eq!(item.appearance.texts.len(), 2);
+    assert_eq!(item.appearance.texts[0].width, 15.0);
+    assert_eq!(item.appearance.texts[1].width, 25.0);
+    assert!(
+      !item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("VIEWPORT"))
+    );
+    assert!(select_space(&mut item, 10).is_err());
+    assert_eq!(item.appearance.spaces.active, 2);
+    select_space(&mut item, 0).unwrap();
+    assert_eq!(item.scale, 2.0);
+    assert_eq!(item.offset, Point::new(-5.0, 80.0));
+    assert_eq!(item.rotation.radians(), 1.0);
+    assert!(!item.appearance.layers[layer].visible);
+    assert!(item.appearance.warnings.is_empty());
+    item.appearance.reset_layers();
+    check_square(&item, 0.0);
+  }
+
+  #[test]
+  fn paper_only_drawing_chooses_first_renderable_text_or_hatch() {
+    use crate::cad_scene::select_space;
+    let entities = format!(
+      "0\nVIEWPORT\n410\nПустой\n0\nHATCH\n410\nЗаливка\n{FILL}0\nMTEXT\n67\n1\n410\nТекст\n40\n2\n1\nПлан\n"
+    );
+    let mut item = sample("", &entities, "").unwrap();
+    assert_eq!(item.appearance.spaces.active, 2);
+    assert!(
+      item
+        .appearance
+        .warnings
+        .iter()
+        .any(|w| w.contains("В модели нет"))
+    );
+    assert_eq!(item.appearance.fills.len(), 1);
+    assert_eq!(item.bounds.width(), 10.0);
+    assert_eq!(item.bounds.height(), 5.0);
+    assert!(select_space(&mut item, 0).unwrap_err().contains("Модель"));
+    assert!(select_space(&mut item, 1).unwrap_err().contains("VIEWPORT"));
+    assert_eq!(item.appearance.spaces.active, 2);
+    select_space(&mut item, 3).unwrap();
+    assert_eq!(item.appearance.texts[0].text, "План");
+    assert!(item.appearance.fills.is_empty());
+    assert_eq!(item.unsupported_entities, 0);
+    let error = sample("", "0\nVIEWPORT\n410\nПустой\n", "")
+      .unwrap_err()
+      .to_string();
+    assert!(error.contains("Модель") && error.contains("Пустой") && error.contains("VIEWPORT"));
+  }
+
+  #[test]
+  fn anonymous_hatches_dimensions_and_nested_inserts_inherit_their_space() {
+    let definitions = format!(
+      "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nTile\n70\n0\n10\n0\n20\n0\n0\nHATCH\n8\n0\n{FILL}0\nENDBLK\n0\nBLOCK\n2\nGroup\n70\n0\n10\n0\n20\n0\n0\nINSERT\n2\ntile\n0\nENDBLK\n0\nBLOCK\n2\n*D1\n70\n0\n10\n0\n20\n0\n0\nLINE\n10\n0\n20\n0\n11\n40\n21\n5\n0\nENDBLK\n0\nENDSEC\n"
+    );
+    let entities = format!(
+      "{SQUARE}0\nINSERT\n2\nGROUP\n10\n20\n0\nINSERT\n2\ngroup\n10\n40\n0\nINSERT\n2\nGroup\n10\n60\n410\nВид\n0\nARC_DIMENSION\n2\n*d1\n410\nВид\n0\nHATCH\n410\nВид\n{FILL}0\nHATCH\n410\nВид\n91\n3\n"
+    );
+    let mut item = sample(&definitions, &entities, "").unwrap();
+    check_square(&item, 0.0);
+    assert_eq!(item.appearance.fills.len(), 2);
+    assert_eq!(item.appearance.fills[0].bounds.min.x, 20.0);
+    assert_eq!(item.appearance.fills[1].bounds.min.x, 40.0);
+    assert_eq!(item.primitives.len(), 1);
+    crate::cad_scene::select_space(&mut item, 1).unwrap();
+    assert_eq!(item.appearance.fills.len(), 2);
+    assert_eq!(item.appearance.fills[0].bounds.min.x, 60.0);
+    assert_eq!(item.appearance.fills[1].bounds.min.x, 0.0);
+    assert_eq!(item.primitives.len(), 1);
+    assert!(!item.appearance.primitive_diagnostic(0));
+    assert_eq!(item.unsupported_entities, 1);
+  }
+
   #[test]
   fn legacy_dxf_keeps_cyrillic_layer_names() {
     let source = concat!(
@@ -1002,10 +1422,37 @@ mod tests {
     );
   }
 
+  fn reference_fonts(default_font: &str) -> Vec<String> {
+    let files = [
+      "GOST_Common Italic.ttf",
+      "ARIALN.TTF",
+      default_font,
+      "GOST_Common.ttf",
+      default_font,
+      default_font,
+    ];
+    files
+      .into_iter()
+      .enumerate()
+      .map(|(i, file)| crate::dxf_scene::font_warning(file, &format!("СГЕНЕРИР_СТИЛЬ_{}", i + 1)))
+      .collect()
+  }
+
   #[test]
   #[ignore = "Нужен локальный эталон DXF_REFERENCE_FIXTURE, чертёж не публикуется"]
   fn reference_drawing_has_no_missing_entities() {
-    let path = std::env::var_os("DXF_REFERENCE_FIXTURE").expect("Задайте DXF_REFERENCE_FIXTURE");
+    check_reference("DXF_REFERENCE_FIXTURE", "");
+  }
+
+  #[test]
+  #[ignore = "Нужен локальный DXF_CONVERTED_REFERENCE_FIXTURE после преобразования DWG"]
+  fn converted_plan_keeps_geometry_and_known_font_substitutions() {
+    // Конвертер записывает txt в трёх стилях без заданного файла шрифта.
+    check_reference("DXF_CONVERTED_REFERENCE_FIXTURE", "txt");
+  }
+
+  fn check_reference(variable: &str, default_font: &str) {
+    let path = std::env::var_os(variable).unwrap_or_else(|| panic!("Задайте {variable}"));
     let started = std::time::Instant::now();
     let item = load_dxf(Path::new(&path)).unwrap();
     eprintln!(
@@ -1025,13 +1472,23 @@ mod tests {
       item.unsupported_entities, 0,
       "Часть эталонного чертежа не отображается"
     );
-    assert!(item.appearance.warnings.is_empty());
+    let mut expected = reference_fonts(default_font);
+    let mut actual = item.appearance.warnings.clone();
+    expected.sort();
+    actual.sort();
+    assert_eq!(
+      actual, expected,
+      "Изменились предупреждения импорта эталона"
+    );
+    assert!(item.appearance.spaces.items[item.appearance.spaces.active].is_model);
+    assert!(item.units.is_known());
+    assert_eq!(item.units.factor(), 1.0);
     assert_eq!(item.appearance.layers.len(), 168);
     assert_eq!(item.appearance.source_counts["HATCH"], 566);
     assert_eq!(item.appearance.source_counts["ARC_DIMENSION"], 7);
     assert_eq!(item.appearance.texts.len(), 337);
     assert_eq!(item.appearance.fills.len(), 735);
-    assert!(item.primitives.len() > 110_000);
+    assert_eq!(item.primitives.len(), 113_151);
     assert_eq!(item.appearance.styles.len(), item.primitives.len());
     assert!(item.appearance.fills.iter().all(|fill| {
       !fill.indices.is_empty()
