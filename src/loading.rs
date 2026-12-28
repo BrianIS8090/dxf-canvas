@@ -56,6 +56,10 @@ impl ImportQueue {
     self.running().is_some() || !self.pending.is_empty()
   }
 
+  pub fn has_reader(&self) -> bool {
+    self.active.is_some()
+  }
+
   pub fn cancel(&mut self) {
     self.pending.clear();
     if let Some(active) = &self.active {

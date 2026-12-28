@@ -300,7 +300,8 @@ pub struct Dimension {
   pub approximate: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DimensionKind {
   Linear {
     start: Point,

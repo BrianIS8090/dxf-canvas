@@ -8,7 +8,7 @@ use crate::{
   spatial::SpatialIndex,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RegionElevation {
   #[default]
   SinglePlane,
@@ -17,16 +17,20 @@ pub enum RegionElevation {
   Projection,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RegionMeasurement {
   pub elevation: RegionElevation,
   pub area: f64,
   pub perimeter: f64,
   pub holes: usize,
   pub approximate: bool,
+  // Контуры и прорези нужны только при наведении до размещения подписи.
+  #[serde(skip)]
   pub boundaries: Vec<Vec<Point>>,
   pub slit_count: usize,
   pub slit_length: f64,
+  #[serde(skip)]
   pub slits: Vec<Vec<Point>>,
   pub contour_only: bool,
 }

@@ -47,7 +47,8 @@ struct Motion {
   selected: Option<usize>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct FileMask {
   pub(super) hidden: Vec<bool>,
   pub(super) selected: Option<usize>,

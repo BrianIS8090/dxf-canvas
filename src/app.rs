@@ -10,7 +10,7 @@ use crate::{
   diagnostics_ui::{paint_report, paint_selected_finding, show_file_report, show_legend},
   geometry::{Bounds, DrawingItem, Point, ViewTransform},
   layout::{arrange, place_new_item},
-  loading::{ImportQueue, is_supported_drawing, show_loading},
+  loading::{ImportQueue, show_loading},
   measurement::{MeasurementState, Tool},
   measurement_ui::{paint_dimension, paint_round_highlight, paint_snap},
   theme::Palette,
@@ -28,6 +28,7 @@ const DEFAULT_LABEL_FONT_SIZE: f32 = 16.0;
 mod geometry_ui;
 mod history;
 mod origin;
+mod project;
 mod space_dimensions;
 mod workspace_ui;
 
@@ -82,6 +83,7 @@ enum CanvasInteraction {
 
 pub struct DxfCanvasApp {
   items: Vec<DrawingItem>,
+  project: project::State,
   history: history::History,
   isolation: Option<history::FileMask>,
   errors: Vec<String>,
@@ -112,6 +114,7 @@ impl DxfCanvasApp {
     crate::theme::apply(&context.egui_ctx, crate::theme::load_preference());
     let mut app = Self {
       items: Vec::new(),
+      project: project::State::local(),
       errors: Vec::new(),
       history: history::History::default(),
       isolation: None,
@@ -136,12 +139,7 @@ impl DxfCanvasApp {
       updates: crate::updates::Updates::load(),
     };
 
-    let startup_files: Vec<_> = std::env::args_os()
-      .skip(1)
-      .map(PathBuf::from)
-      .filter(|path| is_supported_drawing(path))
-      .collect();
-    app.add_paths(startup_files);
+    app.startup_paths(std::env::args_os().skip(1).map(PathBuf::from).collect());
     app
   }
 
@@ -156,6 +154,9 @@ impl DxfCanvasApp {
   }
 
   fn add_paths(&mut self, paths: Vec<PathBuf>) {
+    if self.accept_project_paths(&paths) {
+      return;
+    }
     self.finish_motion();
     if !self.imports.is_busy() {
       self.selection_before_import = self.selected_item;
@@ -555,17 +556,19 @@ impl DxfCanvasApp {
     let rect = response.rect;
     painter.rect_filled(rect, 0.0, Palette::get(painter.ctx()).canvas);
 
-    if self.needs_layout {
-      self.perform_layout(rect);
-    }
-    if self.needs_fit {
-      self.fit_all(rect);
+    if !self.project.modal() {
+      if self.needs_layout {
+        self.perform_layout(rect);
+      }
+      if self.needs_fit {
+        self.fit_all(rect);
+      }
+
+      self.focus_requested_finding(rect);
+      self.focus_workspace_selection(rect);
     }
 
-    self.focus_requested_finding(rect);
-    self.focus_workspace_selection(rect);
-
-    if !self.imports.is_busy() {
+    if !self.imports.is_busy() && !self.project.modal() {
       self.handle_canvas_input(ui, &response, rect);
     }
 
@@ -761,7 +764,7 @@ impl DxfCanvasApp {
     if !dropped.is_empty() {
       self.add_paths(dropped);
     }
-    if self.imports.is_busy() {
+    if self.imports.is_busy() || self.project.modal() || self.project_shortcut(context) {
       return;
     }
     if !context.egui_wants_keyboard_input() {
@@ -813,6 +816,10 @@ impl DxfCanvasApp {
 }
 
 impl eframe::App for DxfCanvasApp {
+  fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    self.project_close(context);
+  }
+
   fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
     let context = root_ui.ctx().clone();
     self.updates.poll(&context);
@@ -821,7 +828,7 @@ impl eframe::App for DxfCanvasApp {
     if show_loading(&context, &self.imports) {
       self.cancel_imports();
     }
-    if !self.checking.is_busy() {
+    if !self.checking.is_busy() && !self.project.has_worker() {
       self.poll_imports(&context);
     }
     if let Some(result) = self.checking.poll(&context, &self.items) {
@@ -833,7 +840,7 @@ impl eframe::App for DxfCanvasApp {
         }
       }
     }
-    if self.imports.is_busy() || self.checking.is_busy() {
+    if self.imports.is_busy() || self.checking.is_busy() || self.project.modal() {
       root_ui.disable();
     }
 
@@ -871,6 +878,8 @@ impl eframe::App for DxfCanvasApp {
     self.checking.show(&context);
     self.show_workspace_dialogs(&context);
     self.updates.show(&context);
+    self.show_project_dialogs(&context);
+    self.poll_project(&context);
   }
 }
 
@@ -1266,6 +1275,7 @@ mod tests {
       }],
     }];
     let mut app = DxfCanvasApp {
+      project: project::State::default(),
       updates: crate::updates::Updates::default(),
       workspace: workspace_ui::WorkspaceUi::default(),
       imports: ImportQueue::default(),

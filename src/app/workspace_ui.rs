@@ -651,6 +651,8 @@ impl DxfCanvasApp {
               "Холст",
             ),
             |ui| {
+              self.show_project_actions(ui);
+              ui.separator();
               ui.checkbox(&mut self.workspace.inspector_visible, "Боковая панель");
               ui.separator();
               ui.label(RichText::new("Подписи на холсте").strong());
@@ -1425,7 +1427,10 @@ impl DxfCanvasApp {
   }
 
   pub(super) fn workspace_dialog_open(&self) -> bool {
-    self.workspace.help_open || self.workspace.clear_target.is_some() || self.updates.open
+    self.workspace.help_open
+      || self.workspace.clear_target.is_some()
+      || self.updates.open
+      || self.project.modal()
   }
 
   pub(super) fn show_status(&mut self, root: &mut egui::Ui) {
@@ -1451,9 +1456,8 @@ impl DxfCanvasApp {
           ui.label(RichText::new(label).small().color(palette.accent));
           ui.separator();
           let hint = self
-            .measurements
-            .notice
-            .as_deref()
+            .project_message()
+            .or(self.measurements.notice.as_deref())
             .unwrap_or(self.measurements.hint());
           ui.add(
             egui::Label::new(RichText::new(hint).small().color(
@@ -1479,6 +1483,8 @@ impl DxfCanvasApp {
         ui.heading("Холст");
         for (key, action) in [
           ("Ctrl+O", "Добавить DWG / DXF"), ("Ctrl+0", "Вписать видимые файлы"),
+          ("Ctrl+Shift+O", "Открыть проект .dxfcanvas"),
+          ("Ctrl+S / Ctrl+Shift+S", "Сохранить проект / сохранить как…"),
           ("Колесо", "Приблизить участок под курсором"),
             ("Средняя кнопка мыши", "Перемещать холст"),
           ("V · левая кнопка мыши", "Выбрать и двигать файл"),
@@ -1488,6 +1494,9 @@ impl DxfCanvasApp {
           ("L / D / R / G / A", "Линейный / диаметр / радиус / угол / площадь"),
           ("Ctrl+Z", "Отменить незавершённое построение или последнее действие на холсте"), ("Esc", "Отменить построение; повторно — вернуться к выбору"),
         ] { ui.horizontal_wrapped(|ui| { ui.label(RichText::new(key).strong()); ui.label(action); }); }
+        ui.separator();
+        ui.heading("Проекты");
+        ui.label("Меню «Холст» сохраняет проект со ссылками на DXF и DWG. Исходники должны оставаться на своих местах без изменений. После закрытия можно восстановить последний сеанс или пропустить его.");
         ui.separator();
         ui.heading("Видимость");
         ui.label("Во вкладке «Файлы» можно скрыть чертёж или оставить его одного. В «Слоях» кнопка «Только» изолирует один слой. Выход из изоляции вернёт прежнюю видимость.");
@@ -1516,6 +1525,7 @@ impl DxfCanvasApp {
           if ui.button("Оставить").clicked() { self.workspace.clear_target = None; }
           if ui.button("Очистить").clicked() {
             if matches!(target, ClearTarget::Canvas) {
+              self.project.forget_current();
               self.history = Default::default();
               self.isolation = None;
               self.workspace.layer_owner = None;

@@ -1,6 +1,7 @@
 use eframe::egui;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Point {
   pub x: f64,
   pub y: f64,
@@ -146,7 +147,8 @@ pub enum MeasureCurve {
   Polyline { points: Vec<Point>, closed: bool },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoundCurve {
   pub center: Point,
   pub radius: f64,
