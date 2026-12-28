@@ -306,6 +306,9 @@ pub fn show_file_report(
       if page_controls(ui, &mut page.outer, rows) {
         page.expanded = None;
       }
+      // Меняем раскрытую группу только после разметки всех заголовков,
+      // иначе в кадре щелчка могут появиться сразу две страницы подробностей.
+      let mut toggle = None;
       for row in page_range(page.outer, rows) {
         let members = report.objects.members(filter, row);
         let first = members[0];
@@ -338,13 +341,13 @@ pub fn show_file_report(
           })
           .clicked()
         {
-          page.expanded = (!expanded).then_some(row);
-          page.inner = selected
+          let inner = selected
             .and_then(|i| members.binary_search(&i).ok())
             .unwrap_or(0)
             / PAGE_SIZE;
+          toggle = Some(((!expanded).then_some(row), inner));
         }
-        if page.expanded == Some(row) {
+        if expanded {
           ui.indent(("diagnostic_object", first), |ui| {
             if members.len() > PAGE_SIZE {
               ui.horizontal_wrapped(|ui| {
@@ -374,6 +377,11 @@ pub fn show_file_report(
             }
           });
         }
+      }
+      if let Some((expanded, inner)) = toggle {
+        page.expanded = expanded;
+        page.inner = inner;
+        ui.ctx().request_repaint();
       }
     });
   ui.data_mut(|d| d.insert_temp(id, page));
@@ -956,6 +964,39 @@ mod tests {
           .center();
         assert!((center.x - (100. * group as f64 + (member as f64 + 0.5) * 0.05)).abs() < 1e-7);
       }
+    }
+  }
+
+  #[test]
+  fn switching_groups_draws_only_one_page_of_details_in_every_frame() {
+    let item = crate::diagnostics_tests::repeated_short_paths();
+    let report = crate::diagnostics::analyze(&item);
+    let context = egui::Context::default();
+    let selected = Some(360);
+    let draw = |click| render_groups(&context, &report, selected, click).0;
+    let check = |labels: &[(String, Rect)], first: &str| {
+      let details: Vec<_> = labels
+        .iter()
+        .filter(|(s, _)| s.contains("Короткий участок:"))
+        .collect();
+      assert_eq!(details.len(), PAGE_SIZE);
+      assert!(details[0].0.starts_with(first));
+    };
+    for (header, old, new) in [
+      ("Элемент 2 ·", "361. №361 ·", "1. №722 ·"),
+      ("Элемент 1 ·", "1. №722 ·", "361. №361 ·"),
+    ] {
+      let before = draw(None);
+      check(&before, old);
+      let center = before
+        .iter()
+        .find(|(s, _)| s.contains(header))
+        .unwrap()
+        .1
+        .center();
+      check(&draw(Some((center, true))), old);
+      check(&draw(Some((center, false))), old);
+      check(&draw(None), new);
     }
   }
 
