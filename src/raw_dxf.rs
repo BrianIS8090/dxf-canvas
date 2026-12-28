@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 
@@ -110,7 +110,7 @@ pub struct Entry {
   pub kind: String,
   pub handle: u64,
   owner: u64,
-  paper: bool,
+  paper: Option<bool>,
   layout: Option<String>,
 }
 
@@ -135,6 +135,7 @@ pub struct Spaces {
   by_name: HashMap<String, usize>,
   by_owner: HashMap<u64, usize>,
   by_block: HashMap<String, usize>,
+  pub conflicts: HashMap<usize, usize>,
 }
 
 fn is_model(name: &str) -> bool {
@@ -177,21 +178,34 @@ impl Spaces {
     Some(index)
   }
 
-  pub fn entity(&mut self, entry: Option<&Entry>, paper: bool) -> usize {
+  pub fn entity(&mut self, entry: Option<&Entry>, paper: bool, container: Option<usize>) -> usize {
     if let Some(entry) = entry {
+      // Владелец из таблицы и сам блок пространства первичны. Группа 410 может
+      // содержать локальное имя модели или устаревшее имя переименованного листа.
+      let owner = self.by_owner.get(&entry.owner).copied();
+      if let Some(index) = container.or(owner) {
+        let conflict = owner.is_some_and(|i| i != index)
+          || entry.paper.is_some_and(|on_sheet| on_sheet != (index != 0))
+          || entry
+            .layout
+            .as_ref()
+            .is_some_and(|name| self.by_name.get(&name_key(name)).copied() != Some(index));
+        if conflict {
+          *self.conflicts.entry(index).or_default() += 1;
+        }
+        return index;
+      }
       if let Some(name) = &entry.layout {
         let index = self.named(name);
         if index != 0 {
           return index;
         }
       }
-      if let Some(&index) = self.by_owner.get(&entry.owner)
-        && index != 0
-      {
-        return index;
-      }
     }
-    if paper || entry.is_some_and(|e| e.paper) {
+    if let Some(index) = container {
+      return index;
+    }
+    if paper || entry.is_some_and(|e| e.paper == Some(true)) {
       self.block("*PAPER_SPACE").unwrap()
     } else {
       0
@@ -240,21 +254,63 @@ impl RawDxf {
         spaces.by_owner.insert(handle, index);
       }
     }
-    // В сокращённых DXF имя листа иногда присутствует только у части объектов.
-    // Остальные записи того же владельца, в том числе видовые экраны, относятся к нему же.
-    for entry in self.sequence.get("").into_iter().flatten() {
-      if let Some(title) = &entry.layout {
-        let index = spaces.named(title);
-        if entry.owner != 0
-          && index != 0
-          && !self
-            .blocks
-            .get(&entry.owner)
-            .is_some_and(|block| is_model(&block.name))
+    for (&handle, block) in &self.blocks {
+      if is_model(&block.name) {
+        spaces.by_owner.insert(handle, 0);
+      }
+    }
+    // Имя вкладки модели может быть локализовано даже в DXF без записей LAYOUT.
+    // Объекты обычных блоков получают пространство от INSERT, поэтому не участвуют здесь.
+    let mut model_titles = HashSet::new();
+    for (block, entries) in &self.sequence {
+      if !block.is_empty() && !is_model(block) {
+        continue;
+      }
+      for entry in entries {
+        if let Some(title) = &entry.layout
+          && (is_model(block) || spaces.by_owner.get(&entry.owner) == Some(&0))
+          && entry.paper != Some(true)
         {
-          spaces.by_owner.entry(entry.owner).or_insert(index);
+          model_titles.insert(name_key(title));
         }
       }
+    }
+    // Имена листов закрепляем в порядке появления, даже если не у всех есть флаг 67.
+    for entry in self.sequence.get("").into_iter().flatten() {
+      if let Some(title) = &entry.layout
+        && !spaces.by_owner.contains_key(&entry.owner)
+        && self
+          .blocks
+          .get(&entry.owner)
+          .is_none_or(|block| is_sheet(&block.name))
+        && (entry.paper == Some(true)
+          || self.blocks.contains_key(&entry.owner)
+          || !model_titles.contains(&name_key(title)))
+      {
+        let index = spaces.named(title);
+        if entry.owner != 0 && index != 0 {
+          spaces.by_owner.insert(entry.owner, index);
+        }
+      }
+    }
+    for (&handle, block) in &self.blocks {
+      if is_sheet(&block.name)
+        && !spaces.by_owner.contains_key(&handle)
+        && let Some(title) = self
+          .sequence
+          .get(&block.name)
+          .into_iter()
+          .flatten()
+          .find_map(|entry| entry.layout.as_deref())
+      {
+        let index = spaces.named(title);
+        if index != 0 {
+          spaces.by_owner.insert(handle, index);
+        }
+      }
+    }
+    for title in model_titles {
+      spaces.by_name.entry(title).or_insert(0);
     }
     for (&handle, block) in &self.blocks {
       let index = spaces
@@ -426,7 +482,7 @@ impl RawDxf {
         } else {
           record.handle(330)
         },
-        paper: record.integer(67, 0) == 1,
+        paper: record.text(67).map(|_| record.integer(67, 0) == 1),
         layout: record
           .text(410)
           .map(str::trim)
