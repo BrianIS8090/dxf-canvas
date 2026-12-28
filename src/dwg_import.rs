@@ -96,7 +96,7 @@ pub fn load_drawing(path: &Path, phase: impl Fn(&str)) -> Result<DrawingItem, St
     .to_string_lossy()
     .trim()
     .to_owned();
-  item.appearance.warnings.extend(warnings);
+  item.appearance.add_file_warnings(&warnings);
   // Конвертер уже закончил работу, поэтому временные данные удаляются вместе с directory.
   Ok(item)
 }
@@ -156,6 +156,13 @@ fn conversion_warnings(report: &str) -> Result<Vec<String>, String> {
   let details = report["warnings"]
     .as_array()
     .ok_or("В отчёте конвертера нет предупреждений")?;
+  if count < details.len() as u64
+    || details
+      .iter()
+      .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+  {
+    return Err("Неверный состав предупреждений DWG-конвертера".into());
+  }
   let mut warnings = Vec::new();
   if replaced > 0 {
     warnings.push(format!("Преобразование сложных объектов DWG: {replaced} объектов представлены {generated} элементами. Состав замен проверен после записи DXF; исходные DWG не изменены."));
@@ -349,10 +356,12 @@ mod tests {
   fn versions_and_extensions_are_checked_before_conversion() {
     assert!(is_dwg(Path::new("русское имя.DWG")));
     assert!(!is_dwg(Path::new("a.dxf")));
-    for version in [b"AC1014", b"AC1032"] {
+    for version in [
+      b"AC1014", b"AC1015", b"AC1018", b"AC1021", b"AC1024", b"AC1027", b"AC1032",
+    ] {
       assert!(validate_version(version).is_ok());
     }
-    for version in [b"AC1009", b"AC9999", b"broken"] {
+    for version in [b"AC1009", b"AC1020", b"AC9999", b"broken", b"ac1032"] {
       assert!(validate_version(version).is_err());
     }
   }
@@ -371,6 +380,12 @@ mod tests {
     assert_eq!(warnings.len(), 3);
     assert!(warnings[1].contains("Unknown object"));
     assert!(conversion_warnings("not json").is_err());
+    for (count, details) in [(0, r#"["Unknown object"]"#), (1, "[null]"), (1, r#"[""]"#)] {
+      let report = format!(
+        r#"{{"engine":"ACadSharp 3.8.35","warning_count":{count},"warnings":{details},"proxy_conversion":{{"source_count":1,"replaced_count":0,"generated_count":0,"verified":true,"duplicate_representations":0}}}}"#
+      );
+      assert!(conversion_warnings(&report).is_err());
+    }
   }
 
   #[test]
@@ -422,15 +437,30 @@ mod tests {
     assert_eq!(item.path, input);
     assert_eq!(item.name, "Пластина 160 х 100");
     assert_eq!(item.primitives.len(), 5);
-    // Генератор также создаёт видовой экран листа: он не поддерживается, но не должен теряться без предупреждения.
-    assert_eq!(item.unsupported_entities, 1);
+    assert_eq!(item.unsupported_entities, 0);
+    assert_eq!(item.appearance.spaces.active, 0);
+    assert_eq!(item.appearance.spaces.items.len(), 2);
+    let sheet = &item.appearance.spaces.items[1];
+    assert_eq!(sheet.name, "Layout1");
+    assert!(!sheet.available);
+    assert_eq!(sheet.unsupported_entities, 1);
     assert!(
-      item
+      sheet
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("VIEWPORT"))
+    );
+    assert!(
+      !item
         .appearance
         .warnings
         .iter()
         .any(|warning| warning.contains("VIEWPORT"))
     );
+    let plate =
+      crate::region::measure_region(&item, crate::geometry::Point::new(20.0, 30.0)).unwrap();
+    assert_eq!(plate.holes, 1);
+    assert!((plate.area - (16_000.0 - 25.0 * std::f64::consts::PI)).abs() < 1e-6);
     assert!(
       item
         .appearance
@@ -449,6 +479,73 @@ mod tests {
     let error = load_drawing(&broken, |_| {}).unwrap_err();
     assert!(error.contains("Не удалось преобразовать DWG"), "{error}");
     assert_eq!(fs::read(&broken).unwrap(), b"AC1032\0\0\0\0");
+  }
+
+  #[test]
+  #[cfg(all(windows, feature = "dwg"))]
+  fn dwg_two_sheets_survive_removal_of_the_intermediate_dxf() {
+    use crate::cad_scene::select_space;
+    let directory = tempfile::tempdir().unwrap();
+    let generator = directory.path().join("generator.exe");
+    fs::write(&generator, CONVERTER).unwrap();
+    let path = directory.path().join("Два листа.dwg");
+    assert!(
+      Command::new(generator)
+        .arg("--write-test-layouts-dwg")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success()
+    );
+    let mut item = load_drawing(&path, |_| {}).unwrap();
+    let before = item.primitives.as_ptr();
+    let warnings = item.appearance.warnings.clone();
+    assert_eq!(
+      item
+        .appearance
+        .spaces
+        .items
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>(),
+      ["Модель", "Layout1", "Узел"]
+    );
+    assert_eq!(item.unsupported_entities, 0);
+    directory.close().unwrap();
+    for (index, width, height) in [(2, 35.0, 25.0), (1, 20.0, 20.0)] {
+      select_space(&mut item, index).unwrap();
+      assert_eq!(item.appearance.spaces.active, index);
+      assert_eq!(item.path, path);
+      assert_eq!(item.name, "Два листа");
+      assert_eq!(item.primitives.len(), 1);
+      assert_eq!(item.unsupported_entities, 1);
+      assert!(item.appearance.texts.is_empty());
+      assert!((item.bounds.width() - width).abs() < 1e-6);
+      assert!((item.bounds.height() - height).abs() < 1e-6);
+      assert!(
+        item
+          .appearance
+          .warnings
+          .iter()
+          .any(|w| w.contains("VIEWPORT"))
+      );
+      assert_eq!(
+        item.appearance.warnings,
+        item.appearance.spaces.items[index].warnings
+      );
+      for warning in warnings
+        .iter()
+        .filter(|w| w.starts_with("DWG ") || w.starts_with("Warning:"))
+      {
+        assert!(item.appearance.warnings.contains(warning));
+      }
+    }
+    select_space(&mut item, 0).unwrap();
+    assert_eq!(item.primitives.as_ptr(), before);
+    assert_eq!(item.primitives.len(), 5);
+    assert_eq!(item.appearance.texts[0].text, "Тест DWG");
+    assert_eq!(item.unsupported_entities, 0);
+    assert_eq!(item.appearance.warnings, warnings);
   }
 
   #[test]

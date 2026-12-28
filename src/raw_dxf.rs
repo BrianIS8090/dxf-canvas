@@ -2,6 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 
+// Ключи нужны только для поиска. В подписи слоя, листа и блока оставляем исходное имя.
+pub fn name_key(name: &str) -> String {
+  name.to_uppercase()
+}
+
 pub fn text_encoding(bytes: &[u8]) -> &'static Encoding {
   if bytes.starts_with(b"AutoCAD Binary DXF") {
     return WINDOWS_1252;
@@ -69,6 +74,10 @@ pub struct Record {
 }
 
 impl Record {
+  fn handle(&self, code: i16) -> u64 {
+    self.text(code).and_then(parse_handle).unwrap_or_default()
+  }
+
   pub fn text(&self, code: i16) -> Option<&str> {
     self
       .pairs
@@ -91,6 +100,105 @@ impl Record {
   }
 }
 
+fn parse_handle(value: &str) -> Option<u64> {
+  u64::from_str_radix(value.trim(), 16)
+    .ok()
+    .filter(|h| *h != 0)
+}
+
+pub struct Entry {
+  pub kind: String,
+  pub handle: u64,
+  owner: u64,
+  paper: bool,
+  layout: Option<String>,
+}
+
+#[derive(Default)]
+struct BlockRecord {
+  name: String,
+  layout: u64,
+}
+
+struct Layout {
+  name: String,
+  handle: u64,
+  owner: u64,
+  order: i32,
+}
+
+// У одного листа может быть имя вкладки, служебное имя блока и ссылка на запись таблицы.
+// Записи LAYOUT обычно идут после ENTITIES, поэтому связываем их по завершении чтения.
+#[derive(Default)]
+pub struct Spaces {
+  pub names: Vec<String>,
+  by_name: HashMap<String, usize>,
+  by_owner: HashMap<u64, usize>,
+  by_block: HashMap<String, usize>,
+}
+
+fn is_model(name: &str) -> bool {
+  matches!(name, "*MODEL_SPACE" | "$MODEL_SPACE")
+}
+
+fn is_sheet(name: &str) -> bool {
+  name
+    .strip_prefix("*PAPER_SPACE")
+    .or_else(|| name.strip_prefix("$PAPER_SPACE"))
+    .is_some_and(|suffix| suffix.bytes().all(|c| c.is_ascii_digit()))
+}
+
+impl Spaces {
+  fn named(&mut self, name: &str) -> usize {
+    let key = name_key(name);
+    if let Some(&index) = self.by_name.get(&key) {
+      return index;
+    }
+    let index = self.names.len();
+    self.names.push(name.to_owned());
+    self.by_name.insert(key, index);
+    index
+  }
+
+  pub fn block(&mut self, key: &str) -> Option<usize> {
+    if is_model(key) {
+      return Some(0);
+    }
+    if let Some(&index) = self.by_block.get(key) {
+      return Some(index);
+    }
+    if !is_sheet(key) {
+      return None;
+    }
+    let suffix = &key["*PAPER_SPACE".len()..];
+    let number = suffix.parse::<usize>().map_or(1, |n| n.saturating_add(2));
+    let index = self.named(&format!("Лист {number}"));
+    self.by_block.insert(key.to_owned(), index);
+    Some(index)
+  }
+
+  pub fn entity(&mut self, entry: Option<&Entry>, paper: bool) -> usize {
+    if let Some(entry) = entry {
+      if let Some(name) = &entry.layout {
+        let index = self.named(name);
+        if index != 0 {
+          return index;
+        }
+      }
+      if let Some(&index) = self.by_owner.get(&entry.owner)
+        && index != 0
+      {
+        return index;
+      }
+    }
+    if paper || entry.is_some_and(|e| e.paper) {
+      self.block("*PAPER_SPACE").unwrap()
+    } else {
+      0
+    }
+  }
+}
+
 #[derive(Default)]
 pub struct RawDxf {
   pub layers: HashMap<String, Record>,
@@ -98,13 +206,70 @@ pub struct RawDxf {
   pub entity_overrides: HashMap<u64, Record>,
   pub mtexts: HashMap<String, Vec<Record>>,
   pub counts: BTreeMap<String, usize>,
-  pub sequence: HashMap<String, Vec<(String, u64)>>,
+  pub sequence: HashMap<String, Vec<Entry>>,
+  blocks: BTreeMap<u64, BlockRecord>,
+  layouts: Vec<Layout>,
   pub wipeouts: HashMap<String, Vec<Record>>,
   pub draw_order: HashMap<u64, u64>,
   pub binary: bool,
 }
 
 impl RawDxf {
+  pub fn spaces(&self) -> Spaces {
+    let mut spaces = Spaces::default();
+    spaces.names.push("Модель".to_owned());
+    spaces.by_name.insert("MODEL".to_owned(), 0);
+    let mut layouts: Vec<_> = self.layouts.iter().collect();
+    layouts.sort_by_key(|layout| layout.order);
+    let owners: HashMap<_, _> = self
+      .blocks
+      .iter()
+      .filter(|(_, block)| block.layout != 0)
+      .map(|(&handle, block)| (block.layout, handle))
+      .collect();
+    for layout in layouts {
+      let handle = owners.get(&layout.handle).copied().unwrap_or(layout.owner);
+      let owner = self.blocks.get(&handle);
+      let index = if owner.is_some_and(|block| is_model(&block.name)) {
+        spaces.by_name.insert(name_key(&layout.name), 0);
+        0
+      } else {
+        spaces.named(&layout.name)
+      };
+      if handle != 0 {
+        spaces.by_owner.insert(handle, index);
+      }
+    }
+    // В сокращённых DXF имя листа иногда присутствует только у части объектов.
+    // Остальные записи того же владельца, в том числе видовые экраны, относятся к нему же.
+    for entry in self.sequence.get("").into_iter().flatten() {
+      if let Some(title) = &entry.layout {
+        let index = spaces.named(title);
+        if entry.owner != 0
+          && index != 0
+          && !self
+            .blocks
+            .get(&entry.owner)
+            .is_some_and(|block| is_model(&block.name))
+        {
+          spaces.by_owner.entry(entry.owner).or_insert(index);
+        }
+      }
+    }
+    for (&handle, block) in &self.blocks {
+      let index = spaces
+        .by_owner
+        .get(&handle)
+        .copied()
+        .or_else(|| spaces.block(&block.name));
+      if let Some(index) = index {
+        spaces.by_owner.insert(handle, index);
+        spaces.by_block.insert(block.name.clone(), index);
+      }
+    }
+    spaces
+  }
+
   pub fn from_bytes(bytes: &[u8], encoding: &'static Encoding) -> Self {
     if bytes.starts_with(b"AutoCAD Binary DXF") {
       return Self {
@@ -121,24 +286,45 @@ impl RawDxf {
     let mut block = String::new();
     let mut record = Record::default();
     let mut lines = text.lines();
+    let mut extension_depth = 0_usize;
     while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
       let Ok(code) = code.trim().parse::<i16>() else {
         continue;
       };
       if code == 0 {
+        extension_depth = 0;
         result.accept(&record, &mut section, &mut block);
         record = Record {
           kind: value.trim().to_owned(),
           pairs: Vec::new(),
         };
       } else {
+        // Ссылка 330 внутри ACAD_REACTORS не является владельцем объекта.
+        if code == 102 {
+          if value.starts_with('{') {
+            extension_depth += 1;
+          } else if value.starts_with('}') {
+            extension_depth = extension_depth.saturating_sub(1);
+          }
+        }
+        if code == 330 && extension_depth > 0 {
+          continue;
+        }
         // Не удерживаем координаты десятков тысяч обычных линий второй раз.
         let retain_all = matches!(
           record.kind.as_str(),
-          "HATCH" | "ARC_DIMENSION" | "LAYER" | "SECTION" | "BLOCK" | "WIPEOUT" | "SORTENTSTABLE"
+          "HATCH"
+            | "ARC_DIMENSION"
+            | "LAYER"
+            | "SECTION"
+            | "BLOCK"
+            | "WIPEOUT"
+            | "SORTENTSTABLE"
+            | "BLOCK_RECORD"
+            | "LAYOUT"
         );
         if retain_all
-          || matches!(code, 5 | 62 | 70 | 420 | 440)
+          || matches!(code, 5 | 62 | 67 | 70 | 330 | 410 | 420 | 440)
           || (record.kind == "MTEXT" && matches!(code, 11 | 21 | 31 | 41 | 50))
         {
           record.pairs.push((code, value.trim_end().to_owned()));
@@ -151,7 +337,7 @@ impl RawDxf {
 
   fn accept(&mut self, record: &Record, section: &mut String, block: &mut String) {
     match record.kind.as_str() {
-      "SECTION" => {
+      "SECTION" if section.is_empty() => {
         *section = record.text(2).unwrap_or("").to_owned();
         return;
       }
@@ -161,7 +347,11 @@ impl RawDxf {
         return;
       }
       "BLOCK" => {
-        *block = record.text(2).unwrap_or("").to_owned();
+        *block = name_key(record.text(2).unwrap_or(""));
+        let owner = record.handle(330);
+        if owner != 0 {
+          self.blocks.entry(owner).or_default().name = block.clone();
+        }
         return;
       }
       "ENDBLK" => {
@@ -169,6 +359,34 @@ impl RawDxf {
         return;
       }
       _ => {}
+    }
+    if section == "TABLES" && record.kind == "BLOCK_RECORD" && record.handle(5) != 0 {
+      self.blocks.insert(
+        record.handle(5),
+        BlockRecord {
+          name: name_key(record.text(2).unwrap_or("")),
+          layout: record.handle(340),
+        },
+      );
+    }
+    if section == "OBJECTS" && record.kind == "LAYOUT" {
+      // В начале LAYOUT те же коды 1 и 330 относятся к параметрам печати и словарю.
+      let last = |code| {
+        record
+          .pairs
+          .iter()
+          .rev()
+          .find(|pair| pair.0 == code)
+          .map(|pair| pair.1.trim())
+      };
+      if let Some(name) = last(1).filter(|name| !name.is_empty()) {
+        self.layouts.push(Layout {
+          name: name.to_owned(),
+          handle: record.handle(5),
+          owner: last(330).and_then(parse_handle).unwrap_or_default(),
+          order: record.integer(71, i32::MAX),
+        });
+      }
     }
     if section == "OBJECTS" && record.kind == "SORTENTSTABLE" {
       let mut entity = None;
@@ -186,22 +404,35 @@ impl RawDxf {
     if section == "TABLES" && record.kind == "LAYER" {
       self
         .layers
-        .insert(record.text(2).unwrap_or("0").to_owned(), record.clone());
+        .insert(name_key(record.text(2).unwrap_or("0")), record.clone());
     }
     if section == "ENTITIES" || section == "BLOCKS" {
       if matches!(record.kind.as_str(), "SEQEND" | "VERTEX" | "EOF" | "") {
         return;
       }
       *self.counts.entry(record.kind.clone()).or_default() += 1;
-      let handle = record
-        .text(5)
-        .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
-        .unwrap_or(0);
-      self
-        .sequence
-        .entry(block.clone())
-        .or_default()
-        .push((record.kind.clone(), handle));
+      self.sequence.entry(block.clone()).or_default().push(Entry {
+        kind: record.kind.clone(),
+        handle: record.handle(5),
+        owner: if record.kind == "HATCH" {
+          // После группы 91 код 330 указывает на границу штриховки.
+          record
+            .pairs
+            .iter()
+            .take_while(|pair| pair.0 != 91)
+            .find(|pair| pair.0 == 330)
+            .and_then(|pair| parse_handle(&pair.1))
+            .unwrap_or_default()
+        } else {
+          record.handle(330)
+        },
+        paper: record.integer(67, 0) == 1,
+        layout: record
+          .text(410)
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_owned),
+      });
       if record.kind == "WIPEOUT" {
         self
           .wipeouts
@@ -241,7 +472,7 @@ mod tests {
     let raw = RawDxf::parse(
       "0\nSECTION\n2\nTABLES\n0\nLAYER\n2\nHidden\n70\n1\n62\n-3\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\nHidden\n91\n1\n0\nENDSEC\n0\nEOF\n",
     );
-    assert_eq!(raw.layers["Hidden"].integer(70, 0), 1);
+    assert_eq!(raw.layers["HIDDEN"].integer(70, 0), 1);
     assert_eq!(raw.extras[""][0].text(8), Some("Hidden"));
     assert_eq!(raw.counts["HATCH"], 1);
   }

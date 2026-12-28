@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use eframe::egui::Color32;
 
-use crate::geometry::{Bounds, Point};
+use crate::geometry::{Bounds, DrawingItem, Point, Primitive};
 
 #[derive(Clone, Debug)]
 pub struct Layer {
@@ -108,8 +108,89 @@ impl SourceCurve {
   }
 }
 
+#[derive(Clone, Debug)]
+pub struct SpaceInfo {
+  pub name: String,
+  pub is_model: bool,
+  pub available: bool,
+  pub unsupported_entities: usize,
+  pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SpaceContent {
+  pub primitives: Vec<Primitive>,
+  pub appearance: Appearance,
+  pub bounds: Bounds,
+  pub unsupported_entities: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DrawingSpaces {
+  pub items: Vec<SpaceInfo>,
+  pub active: usize,
+  // Содержимое активной вкладки находится в DrawingItem. Вложенные сцены не владеют вкладками.
+  inactive: Vec<Option<Box<SpaceContent>>>,
+}
+
+impl DrawingSpaces {
+  pub(crate) fn load(scenes: Vec<(String, SpaceContent)>, active: usize) -> SpaceContent {
+    let mut spaces = Self {
+      active,
+      ..Default::default()
+    };
+    for (index, (name, scene)) in scenes.into_iter().enumerate() {
+      let available = scene.bounds.is_valid();
+      spaces.items.push(SpaceInfo {
+        name,
+        is_model: index == 0,
+        available,
+        unsupported_entities: scene.unsupported_entities,
+        warnings: scene.appearance.warnings.clone(),
+      });
+      spaces.inactive.push(available.then(|| Box::new(scene)));
+    }
+    let mut scene = *spaces.inactive[active]
+      .take()
+      .expect("Выбрана пустая вкладка");
+    scene.appearance.spaces = spaces;
+    scene
+  }
+}
+
+pub fn select_space(item: &mut DrawingItem, index: usize) -> Result<(), String> {
+  let spaces = &mut item.appearance.spaces;
+  let info = spaces.items.get(index).ok_or("Нет такой вкладки чертежа")?;
+  if !info.available {
+    return Err(format!(
+      "Вкладка «{}» недоступна. {}",
+      info.name,
+      info.warnings.join(" ")
+    ));
+  }
+  if index == spaces.active {
+    return Ok(());
+  }
+  let mut next = spaces.inactive[index]
+    .take()
+    .ok_or("Данные вкладки отсутствуют")?;
+  let mut spaces = std::mem::take(spaces);
+  std::mem::swap(&mut item.primitives, &mut next.primitives);
+  std::mem::swap(&mut item.bounds, &mut next.bounds);
+  std::mem::swap(&mut item.appearance, &mut next.appearance);
+  std::mem::swap(
+    &mut item.unsupported_entities,
+    &mut next.unsupported_entities,
+  );
+  spaces.inactive[spaces.active] = Some(next);
+  spaces.active = index;
+  item.appearance.spaces = spaces;
+  Ok(())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Appearance {
+  pub spaces: DrawingSpaces,
   pub source_curves: std::collections::BTreeMap<usize, SourceCurve>,
   pub elevations: Vec<crate::elevation::ElevationObject>,
   pub layers: Vec<Layer>,
@@ -128,6 +209,16 @@ pub struct Appearance {
 }
 
 impl Appearance {
+  pub fn add_file_warnings(&mut self, warnings: &[String]) {
+    self.warnings.extend_from_slice(warnings);
+    for info in &mut self.spaces.items {
+      info.warnings.extend_from_slice(warnings);
+    }
+    for scene in self.spaces.inactive.iter_mut().flatten() {
+      scene.appearance.warnings.extend_from_slice(warnings);
+    }
+  }
+
   pub fn visible(&self, style: &EntityStyle) -> bool {
     style.visible
       && self
