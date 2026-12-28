@@ -1,4 +1,4 @@
-#ifndef AppVersion
+﻿#ifndef AppVersion
   #error AppVersion is required
 #endif
 #ifndef PayloadDir
@@ -81,15 +81,20 @@ Root: HKCU; Subkey: "Software\Classes\{#RegistryName}.DWG"; ValueType: string; V
 Root: HKCU; Subkey: "Software\Classes\{#RegistryName}.DWG\DefaultIcon"; ValueType: string; ValueData: """{app}\dxf-canvas.exe"",0"
 Root: HKCU; Subkey: "Software\Classes\{#RegistryName}.DWG\shell\open\command"; ValueType: string; ValueData: """{app}\dxf-canvas.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\Classes\.dwg\OpenWithProgids"; ValueName: "{#RegistryName}.DWG"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\{#RegistryName}.DXFCANVAS"; ValueType: string; ValueData: "Проект {#AppName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#RegistryName}.DXFCANVAS\DefaultIcon"; ValueType: string; ValueData: """{app}\dxf-canvas.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\{#RegistryName}.DXFCANVAS\shell\open\command"; ValueType: string; ValueData: """{app}\dxf-canvas.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.dxfcanvas\OpenWithProgids"; ValueName: "{#RegistryName}.DXFCANVAS"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\{#RegistryName}\Capabilities"; ValueName: "ApplicationName"; ValueType: string; ValueData: "{#AppName}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\{#RegistryName}\Capabilities"; ValueName: "ApplicationDescription"; ValueType: string; ValueData: "Просмотр DXF и DWG, слои и измерения"
+Root: HKCU; Subkey: "Software\{#RegistryName}\Capabilities"; ValueName: "ApplicationDescription"; ValueType: string; ValueData: "Просмотр DXF и DWG, проекты DXF Холст, слои и измерения"
 Root: HKCU; Subkey: "Software\{#RegistryName}\Capabilities"; ValueName: "ApplicationIcon"; ValueType: string; ValueData: """{app}\dxf-canvas.exe"",0"
 Root: HKCU; Subkey: "Software\{#RegistryName}\Capabilities\FileAssociations"; ValueName: ".dxf"; ValueType: string; ValueData: "{#RegistryName}.DXF"
 Root: HKCU; Subkey: "Software\{#RegistryName}\Capabilities\FileAssociations"; ValueName: ".dwg"; ValueType: string; ValueData: "{#RegistryName}.DWG"
+Root: HKCU; Subkey: "Software\{#RegistryName}\Capabilities\FileAssociations"; ValueName: ".dxfcanvas"; ValueType: string; ValueData: "{#RegistryName}.DXFCANVAS"
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueName: "{#RegistryName}"; ValueType: string; ValueData: "Software\{#RegistryName}\Capabilities"; Flags: uninsdeletevalue
 
 [Run]
-Filename: "ms-settings:defaultapps"; Description: "Открыть выбор приложений по умолчанию для DXF и DWG"; Flags: shellexec postinstall skipifsilent unchecked
+Filename: "ms-settings:defaultapps"; Description: "Открыть выбор приложений по умолчанию для DXF, DWG и проектов .dxfcanvas"; Flags: shellexec postinstall skipifsilent unchecked
 Filename: "{app}\dxf-canvas.exe"; Description: "Запустить {#AppName}"; Flags: nowait postinstall skipifsilent unchecked
 
 [Code]
@@ -97,7 +102,7 @@ function ApplicationRunning(): Boolean;
 var
   Locator, Services, Processes: Variant;
 begin
-  { Не закрываем холст автоматически: раскладка и измерения живут в памяти. }
+  { Пользователь сам сохраняет проект и закрывает окна перед установкой. }
   Result := True;
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
@@ -113,7 +118,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if ApplicationRunning() then
-    Result := 'Завершите работу и закройте все окна DXF Холст, затем повторите установку. Расстановка и измерения текущего окна не сохраняются при закрытии.';
+    Result := 'Сохраните нужные проекты и закройте все окна DXF Холст, затем повторите установку.';
 end;
 
 function InitializeUninstall(): Boolean;

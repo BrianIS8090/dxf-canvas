@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$PayloadDirectory = 'dist/payload',
   [string]$OutputDirectory = 'dist/release',
   [string]$Compiler = $env:DXF_ISCC,
